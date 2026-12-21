@@ -1430,7 +1430,7 @@ local function translator_func(input, seg, env)
     local profile_id = cfg.active_profile or ""
     local profile = cfg.profiles and cfg.profiles[profile_id]
     if not profile then
-        yield_error(seg, send_text, "找不到节点: " .. tostring(profile_id))
+        yield_error(seg, send_text, profile_id == "" and "还没有可用的模型，请运行 rime-llm-config 配置" or "找不到节点: " .. tostring(profile_id))
         return
     end
 

@@ -1,12 +1,6 @@
 {
-    "active_profile": "opencodezenshare",
+    "active_profile": "",
     "profiles": {
-        "opencodezenshare": {
-            "name": "opencodezen",
-            "api_url": "https://opencode.ai/zen/v1/chat/completions",
-            "api_key": "sk-Ol1VX7IiknlhWk5kMfOK6ltkB34qR7e3RkirMd5xhAxdGmuhsGvSMzCbLNLftDIM",
-            "model": "big-pickle"
-        },
         "anthropic": {
             "name": "Anthropic Claude",
             "protocol": "anthropic",

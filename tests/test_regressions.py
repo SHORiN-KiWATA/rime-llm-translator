@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
@@ -154,6 +155,32 @@ class ConfigToolRegressionTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(self.tool.run_ask(["--profile", "codex", "nihao"]), 0)
         self.assertEqual(output.getvalue(), "你好")
+
+    def test_expired_public_node_is_gone(self):
+        shipped = json.loads((ROOT / "src/default_state.json").read_text(encoding="utf-8"))
+        self.assertFalse([p for p in shipped["profiles"].values() if p["api_key"] not in ("", "ollama", "lm-studio")])
+        key = "old public key"
+        with mock.patch.object(self.tool, "RETIRED_PUBLIC_KEY_SHA256", hashlib.sha256(key.encode()).hexdigest()), \
+                mock.patch.object(self.tool, "builtin_cli_profiles", return_value={}):
+            state = self.saved_state()
+            state["active_profile"] = "opencodezenshare"
+            for api_key, kept in ((key, False), ("my own key", True)):
+                state["profiles"]["opencodezenshare"] = {"name": "zen", "api_url": "https://opencode.ai/zen/v1/chat/completions",
+                                                         "api_key": api_key, "model": "m", "thinking": {}}
+                self.tool.save_state(state)
+                loaded = self.tool.load_state()
+                self.assertEqual("opencodezenshare" in loaded["profiles"], kept)
+                self.assertEqual(loaded["active_profile"], "opencodezenshare" if kept else "mine")
+
+    def test_first_run_prefers_a_direct_api_over_a_cli(self):
+        cli = {"name": "c", "protocol": "codex", "model": "m", "binary": "codex", "thinking": {}, "source": "builtin"}
+        api = {"name": "a", "protocol": "openai-chat", "api_url": "https://x/v1/chat/completions", "api_key": "k",
+               "model": "m", "thinking": {}, "source": "miyu"}
+        with mock.patch.object(self.tool, "builtin_cli_profiles", return_value={"codex": cli}), \
+                mock.patch.object(self.tool, "agent_profiles", side_effect=lambda kind: {"miyu_a": api} if kind == "miyu" else {}):
+            self.assertEqual(self.tool.load_state()["active_profile"], "miyu_a")
+        with mock.patch.object(self.tool, "builtin_cli_profiles", return_value={}):
+            self.assertEqual(self.tool.load_state()["active_profile"], "")
 
     def test_config_stamp_follows_the_configuration(self):
         def stamp():

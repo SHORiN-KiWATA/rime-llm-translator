@@ -85,11 +85,11 @@
     
 4. 配置大模型
 
-    运行`rime-llm-config`命令进行模型配置。自带了一个 opencode zen 的公共节点，算是体验一下hhh
+    运行`rime-llm-config`命令进行模型配置：在「供应商和模型」里选一家，按 `i` 填好 API 密钥，再选一个模型；然后到「激活配置」里选中它。没有自带的公共节点，要用自己的密钥，或者用下面说的本机 CLI。
 
-    > 本机装了 `claude` / `codex` / `agy` / `opencode` / `litemiyu` / `miyu` 中任意一个的话，不用填 key 也能直接用，见下面的「本机 CLI 后端」。在 LiteMiyu 或 Miyu 里配好了供应商的话，这里会自动导入，不用再配一遍。
+    > 本机装了 `claude` / `codex` / `agy` / `opencode` / `litemiyu` / `miyu` 中任意一个的话，不用填 key 也能直接用，见下面的「本机 CLI 后端」。在 LiteMiyu 或 Miyu 里配好了供应商的话，这里会自动导入，不用再配一遍。还没选过节点时会自动挑一个能用的，导入的供应商优先于 CLI。
 
-    > opencode zen 从 09-19 起给免费模型加了一道「只能从 OpenCode 里用」的闸，第三方客户端一律 `403 · OpenCode's free tier can only be used from within OpenCode`。实测判据是请求得长得像 opencode 发的：流式、工具清单里有 `shell` 和 `read`、带 `x-opencode-*` 头。所以发往 `opencode.ai/zen` 的请求会自动改成这个形状（流式 + 两条永不调用的占位工具声明），其他节点一个字节都不动。这是对面服务端的策略，他们随时可能改判据，免费模型又开始报 403 的话就是这里过期了。
+    > 用自己的 opencode zen 密钥时要注意：从 09-19 起它给免费模型加了一道「只能从 OpenCode 里用」的闸，第三方客户端一律 `403 · OpenCode's free tier can only be used from within OpenCode`。实测判据是请求得长得像 opencode 发的：流式、工具清单里有 `shell` 和 `read`、带 `x-opencode-*` 头。所以发往 `opencode.ai/zen` 的请求会自动改成这个形状（流式 + 两条永不调用的占位工具声明），其他节点一个字节都不动。这是对面服务端的策略，他们随时可能改判据，免费模型又开始报 403 的话就是这里过期了。
 
 ### 小鹤双拼
 

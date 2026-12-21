@@ -67,6 +67,7 @@ I18N = {
         "cli_tut_1_item": "test{} ({})",
         "cli_tut_2": "2. Wake up AI : type pinyin, then press the trigger key:",
         "cli_tut_2_row": "     {} trigger [{}], e.g. {}",
+        "cli_tut_model": "No usable model yet: run `rime-llm-config`, fill in a key and pick a model under Providers & Models, then activate it.",
         "cli_tut_3": "3. Config GUI : Run `rime-llm-config` in terminal.",
         "cli_tut_3_ex": "Supports model switching, custom vocab, parameter editing, etc.",
         "cli_init_start": "Start initializing Rime-LLM Translator...",
@@ -288,6 +289,7 @@ I18N = {
         "cli_tut_1_item": "test{}（{}）",
         "cli_tut_2": "2. 唤醒大模型 : 正常输入拼音后，按触发键呼出 AI 联想：",
         "cli_tut_2_row": "     {} 触发键 [{}]，例如 {}",
+        "cli_tut_model": "还没有可用的模型：运行 `rime-llm-config`，在「供应商和模型」里填好密钥、选好模型，再到「激活配置」里选中它。",
         "cli_tut_3": "3. 更改配置项 : 随时在终端执行 `rime-llm-config` 打开图形界面",
         "cli_tut_3_ex": "支持热切换模型、自定义词库、修改参数或触发键等功能",
         "cli_init_start": "开始初始化 Rime-LLM Translator...",
@@ -1289,7 +1291,9 @@ def sync_external_profiles(state):
         if isinstance(prof, dict) and prof.get("source") in ("builtin",) + AGENT_SOURCES and pid not in external:
             del profiles[pid]
     if state.get("active_profile") not in profiles:
-        state["active_profile"] = next((k for k, v in profiles.items() if isinstance(v, dict) and profile_is_usable(v)), "")
+        # 没有选过就挑一个能用的；直连 HTTP 比本机 CLI 快得多，排在前面
+        usable = [k for k, v in profiles.items() if isinstance(v, dict) and profile_is_usable(v)]
+        state["active_profile"] = min(usable, key=lambda k: profile_is_cli(profiles[k]), default="")
     return state
 
 
@@ -2052,7 +2056,7 @@ def get_default_state():
                     return data
             except Exception:
                 pass
-    # 找不到打包的 default_state.json 时的最小默认：没有公共节点，需要用户自己填 key
+    # 找不到打包的 default_state.json 时的最小默认
     return {
         "active_profile": "",
         "profiles": {
@@ -2096,6 +2100,7 @@ def migrate_profile(profile):
 
 
 _MIGRATED_PREFIXES = False
+RETIRED_PUBLIC_KEY_SHA256 = "20932416d84c327eff682e8fc364fb8dcaa3a48ab6618b25b30f973a348066e5"
 
 
 def default_prefixes():
@@ -2161,6 +2166,10 @@ def migrate_state(data, default_state):
                  ("miyu_timeout", DEFAULT_MIYU_TIMEOUT), ("miyu_wait", DEFAULT_MIYU_WAIT),
                  ("miyu_tools", False), ("miyu_prompt", DEFAULT_MIYU_PROMPT), ("miyu_binary", "")):
         data["settings"].setdefault(k, v)
+    # 以前自带的公共节点已经撤掉，密钥也过期了；用户换过自己密钥的留着
+    public = data["profiles"].get("opencodezenshare")
+    if isinstance(public, dict) and hashlib.sha256(str(public.get("api_key", "")).encode()).hexdigest() == RETIRED_PUBLIC_KEY_SHA256:
+        del data["profiles"]["opencodezenshare"]
     # 自带节点只播种一次：记下已经播过的 id，用户删掉的不再复活
     seeded = data.get("seeded_defaults")
     default_ids = list(default_state.get("profiles", {}).keys())
@@ -2447,6 +2456,8 @@ def print_tutorial(schemas=None):
         print(f"  {C_GRY}{t('cli_tut_2_row', label, trigger, example)}{C_RES}")
     print(f"  {C_YLW}{t('cli_tut_3')}{C_RES}")
     print(f"  {C_GRY}{t('cli_tut_3_ex')}{C_RES}")
+    if not state.get("active_profile"):
+        print(f"\n  {C_RED}{t('cli_tut_model')}{C_RES}")
     print(f"{C_CYN}{C_BLD}======================================================================={C_RES}\n")
 
 # ==========================================

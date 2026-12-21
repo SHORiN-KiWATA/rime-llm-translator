@@ -67,6 +67,7 @@ I18N = {
         "cli_tut_1_item": "test{} ({})",
         "cli_tut_2": "2. Wake up AI : type pinyin, then press the trigger key:",
         "cli_tut_2_row": "     {} trigger [{}], e.g. {}",
+        "cli_tut_2_again": "     Not what you meant? Press the last key of the trigger once more to replace it.",
         "cli_tut_model": "No usable model yet: run `rime-llm-config`, fill in a key and pick a model under Providers & Models, then activate it.",
         "cli_tut_3": "3. Config GUI : Run `rime-llm-config` in terminal.",
         "cli_tut_3_ex": "Supports model switching, custom vocab, parameter editing, etc.",
@@ -129,6 +130,7 @@ I18N = {
         "tui_st_time": "Max Time (s)",
         "tui_st_cli_timeout": "CLI backend timeout (s)",
         "tui_st_history_bytes": "History Capacity (Bytes)",
+        "tui_st_history_minutes": "History expiry (min, 0=never)",
         "tui_st_miyu_prefix": "Chat prefix (empty=off)",
         "tui_st_miyu_session": "Session name",
         "tui_st_miyu_timeout": "Timeout (s)",
@@ -289,6 +291,7 @@ I18N = {
         "cli_tut_1_item": "test{}（{}）",
         "cli_tut_2": "2. 唤醒大模型 : 正常输入拼音后，按触发键呼出 AI 联想：",
         "cli_tut_2_row": "     {} 触发键 [{}]，例如 {}",
+        "cli_tut_2_again": "     觉得答案不对，再按一次触发键的最后一个键，就换几个新的",
         "cli_tut_model": "还没有可用的模型：运行 `rime-llm-config`，在「供应商和模型」里填好密钥、选好模型，再到「激活配置」里选中它。",
         "cli_tut_3": "3. 更改配置项 : 随时在终端执行 `rime-llm-config` 打开图形界面",
         "cli_tut_3_ex": "支持热切换模型、自定义词库、修改参数或触发键等功能",
@@ -351,6 +354,7 @@ I18N = {
         "tui_st_time": "回复超时 (Max Time)",
         "tui_st_cli_timeout": "CLI 后端超时 (秒)",
         "tui_st_history_bytes": "历史上下文容量 (Bytes)",
+        "tui_st_history_minutes": "历史上下文时效 (分钟, 0=不限)",
         "tui_st_miyu_prefix": "聊天前缀 (留空关闭)",
         "tui_st_miyu_session": "会话名",
         "tui_st_miyu_timeout": "回复超时 (秒)",
@@ -522,6 +526,7 @@ DEFAULT_CLI_TIMEOUT = 60.0
 # 省 token：提示词里随输入变化的部分（前缀规则、命中的词库）按需注入，常驻核心保持恒定，
 # 供应商的前缀缓存（DeepSeek/OpenAI 自动、Anthropic 显式标记）才咬得住。
 DEFAULT_HISTORY_BYTES = 120
+DEFAULT_HISTORY_MINUTES = 10  # 上屏多久以后不再当上文；0 = 不过期
 DEFAULT_NO_HISTORY_PREFIXES = "call,cmd,sh"
 DEFAULT_REPLY_CACHE_MAX = 500
 DEFAULT_REPLY_CACHE_MIN_LEN = 8
@@ -1537,7 +1542,23 @@ def prefix_position(settings):
     return pos if pos in PREFIX_POSITIONS else DEFAULT_PREFIX_POSITION
 
 
-def compose_request(state, user_text=None, history=""):
+WRONG_MAX = 10
+# 用户说不对的时候换一套问法，与 Lua 侧的 PROOF_* 逐字一致
+PROOF_PROMPT = """\
+你是中文校对。用户用拼音打了一句话，输入法转错了。你的任务是猜出用户真正想说的话。
+- 先看意思：这句话是谁在什么场合说的，哪个词放在这里不像人话，就重点改哪个词。
+- 再用拼音核对：读音大致对得上就行。拼音本身常有错打、漏打、颠倒、前后鼻音不分，允许差一两个音。
+- 改完的整句必须通顺、平时真有人会说。不要只换一个谐音字，换完仍然不通顺的不要写。
+- 用户常聊电脑、Linux、编程、AI 和游戏，英文词照原文写。"""
+PROOF_ASK = ("先写一行“别扭：”，指出最不自然的词和这里真正想说的意思，不超过 20 个字。"
+             "再写 3 个改好的整句，每行一个，最自然的在前：三句对别扭的地方要有三种不同的猜测，不能只差语气词、标点或同义说法。不要编号和别的解释。")
+
+
+def wrong_list(wrong):
+    return "\n".join(f"- {x}" for x in wrong[-WRONG_MAX:])
+
+
+def compose_request(state, user_text=None, history="", wrong=(), syllables="", rime=""):
     """(system 核心, system 追加, user 正文)。HTTP 线（Lua）和 CLI 线（这里）必须一致。
 
     system 核心恒定；词库追加在它后面；前缀规则按「规则位置」决定放 system 末尾还是 user 里。
@@ -1554,13 +1575,22 @@ def compose_request(state, user_text=None, history=""):
     extra = ("\n" + instructions if instructions and pos == "system" else "")
     extra += vocab_block(state.get("vocab", {}), vocab_text)
 
+    if wrong and not split_prefix(user_text or "")[0]:
+        body = (f"上文（只用来理解意思，拼音里没有的词不要加进句子）：{history}\n" if history else "") + f"拼音：{user_text}" + (f"\n切分：{syllables}" if syllables else "")
+        body += f"\n本地词库逐词拼的（个别词可能对，整句常不通）：{rime}" if rime else ""
+        return PROOF_PROMPT, extra, body + f"\n转错的结果：\n{wrong_list(wrong)}\n\n{PROOF_ASK}"
+
     body = user_text or ""
+    if syllables:   # Lua 侧切好传过来的，切法只在那边写一份
+        body += f"\n【音节切分参考】：{syllables}"
     if history:
         body = f"【历史输入】：{history}\n【当前输入】：{body}"
     if instructions and pos == "user_before":
         body = instructions + "\n\n" + body
     elif instructions and pos == "user_after":
         body = body + "\n\n" + instructions
+    if wrong:
+        body += f"\n\n【用户说这些结果不对】：\n{wrong_list(wrong)}\n请重新给一个不同的结果。只输出结果本身，不要解释。"
     return core, extra, body
 
 
@@ -1964,9 +1994,9 @@ def run_chat(argv):
 
 
 def run_ask(argv):
-    """`rime-llm-config ask [--profile ID] [--history TEXT] <text>`：一次性问答，正文写 stdout；
+    """`rime-llm-config ask [--profile ID] [--history TEXT] [--wrong TEXT]... [--syllables TEXT] [--rime TEXT] <text>`：一次性问答，正文写 stdout；
     失败时 stdout 首行为 `ERR: ...` 并以 1 退出（Lua 侧靠前缀分辨）。"""
-    profile_id, history, text = "", "", []
+    profile_id, history, wrong, syllables, rime, text = "", "", [], "", "", []
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -1974,6 +2004,12 @@ def run_ask(argv):
             profile_id = argv[i + 1]; i += 2
         elif a == "--history" and i + 1 < len(argv):
             history = argv[i + 1]; i += 2
+        elif a == "--wrong" and i + 1 < len(argv):
+            wrong.append(argv[i + 1]); i += 2
+        elif a == "--syllables" and i + 1 < len(argv):
+            syllables = argv[i + 1]; i += 2
+        elif a == "--rime" and i + 1 < len(argv):
+            rime = argv[i + 1]; i += 2
         else:
             text.append(a); i += 1
     user_text = " ".join(text).strip()
@@ -1996,7 +2032,7 @@ def run_ask(argv):
         print("ERR: empty input"); return 1
     if history and not history_wanted(state, user_text):
         history = ""
-    core, extra, user_text = compose_request(state, user_text, history)
+    core, extra, user_text = compose_request(state, user_text, history, wrong, syllables, rime)
     system_prompt = core + extra
     try:
         timeout = float(settings.get("cli_timeout", DEFAULT_CLI_TIMEOUT))
@@ -2070,7 +2106,7 @@ def get_default_state():
             "prompt": "你是一个智能拼音输入法引擎。你的职责是把用户输入的拼音转换为流畅、通顺、合理的句子，识别错输、漏输、乱序。你的输出会直接上屏：禁止任何客套话，禁止 Markdown。",
             "ai_trigger": "vv", "max_tokens": 4000, "temperature": 0.1,
             "connect_timeout": 2.0, "max_time": 30.0, "cli_timeout": DEFAULT_CLI_TIMEOUT,
-            "max_history_bytes": DEFAULT_HISTORY_BYTES, **TOKEN_SAVER_DEFAULTS,
+            "max_history_bytes": DEFAULT_HISTORY_BYTES, "history_minutes": DEFAULT_HISTORY_MINUTES, **TOKEN_SAVER_DEFAULTS,
             "miyu_prefix": DEFAULT_MIYU_PREFIX, "miyu_session": DEFAULT_MIYU_SESSION,
             "miyu_timeout": DEFAULT_MIYU_TIMEOUT, "miyu_wait": DEFAULT_MIYU_WAIT,
             "miyu_tools": False, "miyu_prompt": DEFAULT_MIYU_PROMPT, "miyu_binary": "",
@@ -2160,6 +2196,7 @@ def migrate_state(data, default_state):
     for k, v in default_state.get("settings", {}).items():
         data["settings"].setdefault(k, v)
     data["settings"].setdefault("cli_timeout", DEFAULT_CLI_TIMEOUT)
+    data["settings"].setdefault("history_minutes", DEFAULT_HISTORY_MINUTES)
     for k, v in TOKEN_SAVER_DEFAULTS.items():
         data["settings"].setdefault(k, v)
     for k, v in (("miyu_prefix", DEFAULT_MIYU_PREFIX), ("miyu_session", DEFAULT_MIYU_SESSION),
@@ -2299,8 +2336,8 @@ def export_to_lua(state):
         f"\n        [{lua_str(k)}] = {lua_long(prompt_rules[k])}," for k in words if k in prompt_rules
     )
     vocab_terms = [str(x) for x in state.get("vocab", {}).get("terms", []) if str(x).strip()]
-    stamp = hashlib.sha1(
-        (str(settings.get("prompt", "")) + "\0" + json.dumps(state.get("vocab", {}), sort_keys=True, ensure_ascii=False)
+    stamp = hashlib.sha1(   # 开头的数字是请求拼法的版本：拼法改了，按旧拼法问来的答案就不再用
+        ("2\0" + str(settings.get("prompt", "")) + "\0" + json.dumps(state.get("vocab", {}), sort_keys=True, ensure_ascii=False)
          ).encode("utf-8")).hexdigest()[:12]
     vocab_maps = ", ".join(
         f"{{ {lua_str(k)}, {lua_str(v)} }}"
@@ -2374,6 +2411,7 @@ return {{
     connect_timeout = {lua_num(settings.get('connect_timeout', 2.0), 2.0)},
     max_time = {lua_num(settings.get('max_time', 30.0), 30.0)},
     max_history_bytes = {lua_num(settings.get('max_history_bytes', DEFAULT_HISTORY_BYTES), DEFAULT_HISTORY_BYTES)},
+    history_minutes = {lua_num(settings.get('history_minutes', DEFAULT_HISTORY_MINUTES), DEFAULT_HISTORY_MINUTES)},
     cli_timeout = {lua_num(settings.get('cli_timeout', DEFAULT_CLI_TIMEOUT), DEFAULT_CLI_TIMEOUT)},
     miyu_prefix = {lua_str(str(settings.get('miyu_prefix', DEFAULT_MIYU_PREFIX) or '').strip())},
     prompt_fallback = {lua_long(prompt_fallback)},
@@ -2454,6 +2492,7 @@ def print_tutorial(schemas=None):
     print(f"  {C_YLW}{t('cli_tut_2')}{C_RES}")
     for label, trigger, example in rows:
         print(f"  {C_GRY}{t('cli_tut_2_row', label, trigger, example)}{C_RES}")
+    print(f"  {C_GRY}{t('cli_tut_2_again')}{C_RES}")
     print(f"  {C_YLW}{t('cli_tut_3')}{C_RES}")
     print(f"  {C_GRY}{t('cli_tut_3_ex')}{C_RES}")
     if not state.get("active_profile"):
@@ -2971,6 +3010,7 @@ def cli_handler():
             print(f"  {pad_str(t('tui_st_temp'), 25)}: {s.get('temperature', 0.1)}")
             print(f"  {pad_str(t('tui_st_time'), 25)}: {s.get('max_time', 30.0)}")
             print(f"  {pad_str(t('tui_st_history_bytes'), 25)}: {s.get('max_history_bytes', 240)}")
+            print(f"  {pad_str(t('tui_st_history_minutes'), 25)}: {s.get('history_minutes', DEFAULT_HISTORY_MINUTES)}")
             prefix = str(s.get("miyu_prefix", DEFAULT_MIYU_PREFIX) or "").strip()
             if prefix:
                 try:
@@ -3818,6 +3858,7 @@ def run_app(stdscr):
                 {"label": t('tui_st_temp'), "value": str(s.get("temperature", 0.1))},
                 {"label": t('tui_st_time'), "value": str(s.get("max_time", 30.0))},
                 {"label": t('tui_st_history_bytes'), "value": str(s.get("max_history_bytes", 240))},
+                {"label": t('tui_st_history_minutes'), "value": str(s.get("history_minutes", DEFAULT_HISTORY_MINUTES))},
                 {"label": t('tui_st_cli_timeout'), "value": str(s.get("cli_timeout", DEFAULT_CLI_TIMEOUT))},
             ]
 
@@ -3828,7 +3869,8 @@ def run_app(stdscr):
                 s["temperature"] = float(res[3]) if res[3].replace('.','',1).isdigit() else 0.1
                 s["max_time"] = float(res[4]) if res[4].replace('.','',1).isdigit() else 30.0
                 s["max_history_bytes"] = int(res[5]) if res[5].isdigit() else 240
-                s["cli_timeout"] = float(res[6]) if res[6].replace('.','',1).isdigit() else DEFAULT_CLI_TIMEOUT
+                s["history_minutes"] = int(res[6]) if res[6].isdigit() else DEFAULT_HISTORY_MINUTES
+                s["cli_timeout"] = float(res[7]) if res[7].replace('.','',1).isdigit() else DEFAULT_CLI_TIMEOUT
                 save_state(state)
 
         elif choice == "edit_miyu":

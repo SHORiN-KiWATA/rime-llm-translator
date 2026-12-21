@@ -36,11 +36,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(("data: " + json.dumps(data) + "\n\n").encode())
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         case = self.path.strip("/")
         self.send_response(200)
-        if case in ("length", "json"):
+        if case in ("length", "json", "parrot"):
             text, finish = ("半句话", "length") if case == "length" else ("整句话", "stop")
+            if case == "parrot":
+                text = "新花样" if request["temperature"] >= 1 else "老样子"
             body = json.dumps({"choices": [{"message": {"content": text}, "finish_reason": finish}]}).encode()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -73,11 +75,12 @@ local function read(name, default)
     local s = f:read("*a"); f:close(); return s
 end
 local profiles = { cli = { name = "cli", protocol = "codex", model = "m" } }
-for _, id in ipairs({ "timeout", "dropped", "length", "stream", "json" }) do
+for _, id in ipairs({ "timeout", "dropped", "length", "stream", "json", "parrot" }) do
     profiles[id] = { name = id, protocol = "openai-chat", model = "m", api_key = "k",
         api_url = "http://127.0.0.1:%d/" .. id }
 end
 return { active_profile = read("active", "json"), config_stamp = read("stamp", "initial"), profiles = profiles,
+    history_minutes = tonumber(read("minutes", "10")), temperature = 0.1,
     ai_trigger = "vv", miyu_prefix = "miyu:", prompt_core = "p", prompt_rules = {}, rule_words = { "call" },
     no_history_prefixes = { "call" }, reply_cache_file = dir .. "/replies.json", max_time = 1.0,
     max_history_bytes = 120, tmp_dirs = { dir } }
@@ -155,6 +158,39 @@ class ConfigToolRegressionTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(self.tool.run_ask(["--profile", "codex", "nihao"]), 0)
         self.assertEqual(output.getvalue(), "你好")
+
+    def test_wrong_answers_reach_the_model(self):
+        state = self.saved_state()
+        state["profiles"]["mine"].update(protocol="codex", binary="codex")
+        self.tool.save_state(state)
+        with mock.patch.object(self.tool, "cli_complete", return_value="你好") as complete, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.tool.run_ask(["--profile", "mine", "--wrong", "甲", "--wrong", "乙",
+                                                "--syllables", "ni hao", "--rime", "拟好", "nihao"]), 0)
+        self.assertEqual(complete.call_args.args[2], "拼音：nihao\n切分：ni hao\n本地词库逐词拼的（个别词可能对，整句常不通）：拟好\n转错的结果：\n- 甲\n- 乙\n\n" + self.tool.PROOF_ASK)
+
+    @unittest.skipUnless(shutil.which("lua"), "requires Lua")
+    def test_lua_and_python_build_the_same_user_message(self):
+        state = self.saved_state()
+        script = ('local m = dofile("src/llm_translator.lua"); local c = dofile(arg[1]); local r = {} '
+                  'for i = 4, #arg do r[#r + 1] = arg[i] end if #r > 0 then r.rime = "拟好" end '
+                  'local i = m._prefix_instructions(c, m._analyze_prefix(c, arg[2])) '
+                  'io.write(m._build_user_content(c, arg[2], arg[3], i, r))')
+        path = self.home / "compose.lua"
+        path.write_text(script, encoding="utf-8")
+        for text, syllables, history, wrong in (("nihao", "ni hao", "", []), ("nihao", "ni hao", "上文", ["甲"]),
+                                                ("ni hao", "", "上文", []),
+                                                ("jp:nihao", "", "上文", [str(i) for i in range(13)])):
+            with self.subTest(text=text, wrong=wrong):
+                lua = subprocess.run(["lua", str(path), self.tool.LUA_FILE, text, history, *wrong], cwd=ROOT,
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(lua.returncode, 0, lua.stderr)
+                self.assertEqual(lua.stdout, self.tool.compose_request(state, text, history, wrong, syllables, "拟好" if wrong else "")[2])
+        lua = subprocess.run(["lua", "-e", 'io.write(dofile("src/llm_translator.lua")._proof_prompt)'], cwd=ROOT,
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(lua.stdout, self.tool.PROOF_PROMPT)
+        self.assertEqual(self.tool.compose_request(state, "nihao", "", ["甲"])[0], self.tool.PROOF_PROMPT)
+        self.assertNotEqual(self.tool.compose_request(state, "jp:nihao", "", ["甲"])[0], self.tool.PROOF_PROMPT)
 
     def test_expired_public_node_is_gone(self):
         shipped = json.loads((ROOT / "src/default_state.json").read_text(encoding="utf-8"))

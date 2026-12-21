@@ -73,7 +73,7 @@ return flypy_test_config
                 thread.join(timeout=5)
         self.assertEqual(len(requests), 2, requests)
         self.assertEqual(requests[0]["messages"][-1]["content"], "ni hao")
-        self.assertEqual(requests[1]["messages"][-1]["content"], "nihao")
+        self.assertEqual(requests[1]["messages"][-1]["content"], "nihao\n【音节切分参考】：ni hao")
 
 
 class FlypyInitializationTests(unittest.TestCase):

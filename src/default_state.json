@@ -60,6 +60,7 @@
         "max_time": 30.0,
         "cli_timeout": 60.0,
         "max_history_bytes": 120,
+        "history_minutes": 10,
         "miyu_prefix": "miyu:",
         "miyu_session": "rime",
         "miyu_timeout": 300.0,

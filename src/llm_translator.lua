@@ -3,7 +3,8 @@
 -- 功能：基于 LLM 的拼音长句整句翻译引擎
 --   · translator：把武装好的拼音整段交给大模型，结果作为第一个候选
 --   · processor ：截获触发键（默认 vv）的最后一个字符，把触发词从编码区拿掉并
---                 记下当时的拼音（context property），编码区里永远只有纯拼音
+--                 记下当时的拼音（context property），编码区里永远只有纯拼音；
+--                 答案出来以后再按一次那个字符，表示不对，换几个新的
 --   · HTTP 线走 curl，协议只有 openai-chat / anthropic 两种；厂商差异（思考档、
 --     改模型名）全部由 rime-llm-config 在导出 config.lua 时解析成 request_extra
 --   · CLI 线（claude / codex / agy / opencode / litemiyu / miyu）交给 rime-llm-config ask
@@ -424,6 +425,56 @@ for _, initial in ipairs({ "j", "q", "x", "y" }) do
     flypy_syllables[initial .. "v"] = initial .. "u"
 end
 
+-- 模型不擅长切连在一起的字母（`yanchi` 会看成「烟抽」），先按音节切好附在后面给它参考。
+-- 顺手把相邻两个字母打颠倒的（`nihoa`）、中间多打一个的（`shanhg`）改过来。只是参考，原文
+-- 照发：别的错拼和英文切出来是碎的，英文偶尔还会被改坏。带前缀的不切，本来就有空格的（双拼）切了也一样
+local pinyin_syllables = {}
+for _, syllable in pairs(flypy_syllables) do pinyin_syllables[syllable] = true end
+
+-- 一段字母改一处能变成的音节和代价。打颠倒最常见，代价比两个音节还低，这样 `xina` 会改成 xian；
+-- 误伤很少：词库里最常用的 4 万个词只有 15 个会被改（`ni a`、`xi na` 之类），而且原文还在
+local function repaired_syllable(piece)
+    for j = 1, #piece - 1 do
+        local fixed = string.sub(piece, 1, j - 1) .. string.sub(piece, j + 1, j + 1)
+            .. string.sub(piece, j, j) .. string.sub(piece, j + 2)
+        if pinyin_syllables[fixed] then return fixed, 1.5 end
+    end
+    for j = 2, #piece - 1 do
+        local fixed = string.sub(piece, 1, j - 1) .. string.sub(piece, j + 1)
+        if pinyin_syllables[fixed] then return fixed, 3.1 end
+    end
+end
+
+local function split_syllables(run)
+    -- 从后往前算代价最小的切法：一个音节 1，一个认不出的字母 2；一样时取更长的（xian 不拆成 xi an）
+    local n = #run
+    local cost, len, fix = { [n + 1] = 0 }, {}, {}
+    for i = n, 1, -1 do
+        cost[i], len[i] = cost[i + 1] + 2, 1
+        for l = 1, math.min(7, n - i + 1) do
+            local piece = string.sub(run, i, i + l - 1)
+            if pinyin_syllables[piece] then
+                if cost[i + l] + 1 <= cost[i] then cost[i], len[i], fix[i] = cost[i + l] + 1, l, nil end
+            elseif l >= 3 then
+                local fixed, price = repaired_syllable(piece)
+                if fixed and cost[i + l] + price < cost[i] then cost[i], len[i], fix[i] = cost[i + l] + price, l, fixed end
+            end
+        end
+    end
+    local out, i = {}, 1
+    while i <= n do
+        out[#out + 1] = fix[i] or string.sub(run, i, i + len[i] - 1)
+        i = i + len[i]
+    end
+    return table.concat(out, " ")
+end
+
+local function syllables_of(text)
+    if #split_prefix(text) > 0 then return "" end
+    local split = string.gsub(text, "%a+", function(run) return split_syllables(string.lower(run)) end)
+    return split ~= string.lower(text) and split or ""
+end
+
 local function expand_flypy(cfg, text)
     local prefixes, body = split_prefix(text)
     local protected = {}
@@ -572,8 +623,9 @@ end
 -- ==============================================================================
 -- 上屏历史（按字节容量的滑动窗口）与回复缓存
 -- ==============================================================================
-local commit_history = {}
+local commit_history = {}      -- { text = 上屏的字, at = 时间 }，旧的在前
 local current_history_bytes = 0
+local DEFAULT_HISTORY_MINUTES = 10
 local commit_seq = 0   -- 上屏次数；不带上文的请求拿它当缓存键，见 translator_func
 
 -- 只留末尾 max_bytes 字节，切口落在 UTF-8 字符边界上
@@ -592,12 +644,26 @@ local function push_history(text, max_bytes)
     commit_seq = commit_seq + 1
     -- 单句就超出容量时留它的后半截；整句丢掉的话，刚打完一个长句反而没有上文了
     text = utf8_tail(text, max_bytes)
-    table.insert(commit_history, text)
+    table.insert(commit_history, { text = text, at = os.time() })
     current_history_bytes = current_history_bytes + #text
     while current_history_bytes > max_bytes and #commit_history > 0 do
         local removed = table.remove(commit_history, 1)
-        current_history_bytes = current_history_bytes - #removed
+        current_history_bytes = current_history_bytes - #removed.text
     end
+end
+
+-- 还没过期的上文。隔了很久、多半是在别处打的字，既帮不上忙，也没必要发出去
+local function recent_history(cfg)
+    local minutes = tonumber(cfg.history_minutes) or DEFAULT_HISTORY_MINUTES
+    if minutes > 0 then
+        local oldest = os.time() - minutes * 60
+        while commit_history[1] and commit_history[1].at < oldest do
+            current_history_bytes = current_history_bytes - #table.remove(commit_history, 1).text
+        end
+    end
+    local parts = {}
+    for i, item in ipairs(commit_history) do parts[i] = item.text end
+    return table.concat(parts)
 end
 
 -- 缓存里以这两个字节开头的值不是答案：BG 表示「这一问已经转后台了」，ERR 表示「刚问过、失败了」
@@ -625,6 +691,13 @@ local function cache_put(key, value, ttl)
         end
     end
     reply_cache.map[key] = { v = value, exp = ttl and (os.time() + ttl) or nil }
+end
+
+local function cache_drop(key)
+    reply_cache.map[key] = nil
+    for i = #reply_cache.order, 1, -1 do
+        if reply_cache.order[i] == key then table.remove(reply_cache.order, i) end
+    end
 end
 
 -- ==============================================================================
@@ -696,6 +769,14 @@ local function disk_cache_put(cfg, key, text)
     disk_cache_flush(cfg)
 end
 
+local function disk_cache_drop(cfg, key)
+    local map = disk_cache_load(cfg)
+    if map[key] == nil then return end
+    map[key] = nil
+    disk_cache.dirty = true
+    disk_cache_flush(cfg)
+end
+
 -- ==============================================================================
 -- token 用量：每次 HTTP 请求把响应里的 usage 累加进 usage.json，`rime-llm-config usage` 看
 -- ==============================================================================
@@ -762,10 +843,16 @@ local function run_config_tool(cmd, who)
     return trim(response), nil
 end
 
-local function ask_cli_backend(cfg, profile_id, profile, send_text, history_text)
+local function ask_cli_backend(cfg, profile_id, profile, send_text, history_text, wrong)
+    local wrong_args = {}
+    for i, text in ipairs(wrong or {}) do wrong_args[i] = "--wrong " .. shell_quote(text) .. " " end
+    local syllables = syllables_of(send_text)
+    if syllables ~= "" then wrong_args[#wrong_args + 1] = "--syllables " .. shell_quote(syllables) .. " " end
+    if wrong and (wrong.rime or "") ~= "" then wrong_args[#wrong_args + 1] = "--rime " .. shell_quote(wrong.rime) .. " " end
     local cmd = string.format(
-        "%s ask --profile %s --history %s %s 2>/dev/null",
-        shell_quote(config_tool_of(cfg)), shell_quote(profile_id), shell_quote(history_text or ""), shell_quote(send_text)
+        "%s ask --profile %s --history %s %s%s 2>/dev/null",
+        shell_quote(config_tool_of(cfg)), shell_quote(profile_id), shell_quote(history_text or ""),
+        table.concat(wrong_args), shell_quote(send_text)
     )
     return run_config_tool(cmd, profile.binary or "CLI")
 end
@@ -940,16 +1027,108 @@ local function compose_system(cfg, text, pinfo, instructions)
     return core, extra .. vocab_text(cfg, text)
 end
 
--- user 正文：上文 + 当前输入，规则按配置贴在输入前或输入后
-local function build_user_content(cfg, send_text, history_text, instructions)
-    local body = send_text
-    if history_text ~= "" then
-        body = string.format("【历史输入】：%s\n【当前输入】：%s", history_text, send_text)
+-- 用户说不对的时候换一套问法（与 rime-llm-config 的 PROOF_* 逐字一致）。还当「拼音转换」来问，模型
+-- 只会对着读音换谐音字；当「校对」来问，先说出哪里别扭再改，才会去管句子的意思
+local PROOF_PROMPT = [[
+你是中文校对。用户用拼音打了一句话，输入法转错了。你的任务是猜出用户真正想说的话。
+- 先看意思：这句话是谁在什么场合说的，哪个词放在这里不像人话，就重点改哪个词。
+- 再用拼音核对：读音大致对得上就行。拼音本身常有错打、漏打、颠倒、前后鼻音不分，允许差一两个音。
+- 改完的整句必须通顺、平时真有人会说。不要只换一个谐音字，换完仍然不通顺的不要写。
+- 用户常聊电脑、Linux、编程、AI 和游戏，英文词照原文写。]]
+local PROOF_ASK = "先写一行“别扭：”，指出最不自然的词和这里真正想说的意思，不超过 20 个字。"
+    .. "再写 3 个改好的整句，每行一个，最自然的在前：三句对别扭的地方要有三种不同的猜测，不能只差语气词、标点或同义说法。不要编号和别的解释。"
+local WRONG_MAX = 10
+local MORE_SHOW = 3
+
+local function wrong_list(wrong)
+    local lines = {}
+    for i = math.max(1, #wrong - WRONG_MAX + 1), #wrong do lines[#lines + 1] = "- " .. wrong[i] end
+    return table.concat(lines, "\n")
+end
+
+local function wants_proof(send_text, wrong)
+    return wrong ~= nil and #wrong > 0 and #split_prefix(send_text) == 0
+end
+
+-- Rime 自己拼的整句，用户说不对时给模型参考：它常把模型漏掉的词补上（`mei yi xiang` 是每一项）。
+-- 另开的翻译器只要活着，就会跟着上屏再学一遍，词频记成双倍；留到 Rime 退出时才释放还可能崩。
+-- 所以每次现开，查完立刻回收。查询单独放一个函数里，返回以后栈上才没有它的引用，回收得掉
+local function query_rime(env, text)
+    local rime = Component.Translator(env.engine, "translator", "script_translator")
+    local flypy = input_scheme_of(env) == "flypy"
+    return (string.gsub(select(2, split_prefix(text)), "%a+", function(run)
+        local code = flypy and run or string.gsub(split_syllables(string.lower(run)), " ", "'")
+        local seg = Segment(0, #code)
+        seg.tags = Set({ "abc" })
+        local found = rime:query(code, seg)
+        if not found then return end
+        for cand in found:iter() do return cand._end == #code and cand.text or nil end
+    end))
+end
+
+local function rime_sentence(env, text)
+    if not Component or not Component.Translator then return "" end
+    local ok, sentence = pcall(query_rime, env, text)
+    collectgarbage()
+    return ok and sentence or ""
+end
+
+local function proof_content(send_text, history_text, wrong)
+    local syllables = syllables_of(send_text)
+    return (history_text ~= "" and "上文（只用来理解意思，拼音里没有的词不要加进句子）：" .. history_text .. "\n" or "") .. "拼音：" .. send_text
+        .. (syllables ~= "" and "\n切分：" .. syllables or "")
+        .. ((wrong.rime or "") ~= "" and "\n本地词库逐词拼的（个别词可能对，整句常不通）：" .. wrong.rime or "")
+        .. "\n转错的结果：\n" .. wrong_list(wrong) .. "\n\n" .. PROOF_ASK
+end
+
+-- 只差标点、空格和大小写的算同一句
+local function without_punctuation(text)
+    text = string.lower(string.gsub(text, "[%s%p]", ""))
+    for mark in string.gmatch("， 。 ！ ？ 、 ； ： “ ” ‘ ’ 《 》 （ ） … —", "%S+") do
+        text = string.gsub(text, mark, "")
     end
-    if instructions == "" then return body end
-    local pos = position_of(cfg)
-    if pos == "user_before" then return instructions .. "\n\n" .. body end
-    if pos == "user_after" then return body .. "\n\n" .. instructions end
+    return text
+end
+
+-- 把换来的结果拆开，去掉空行、编号和用户说过不对的
+local function parse_more(text, prefixed, wrong)
+    local seen, out = {}, {}
+    local function key(item) return prefixed and item or without_punctuation(item) end
+    for _, old in ipairs(wrong) do seen[key(old)] = true end
+    local function add(item)
+        if key(item) ~= "" and not seen[key(item)] then
+            seen[key(item)] = true
+            out[#out + 1] = item
+        end
+    end
+    if prefixed then add(text) return out end
+    for line in string.gmatch(text, "[^\r\n]+") do
+        local item = string.find(line, "^%s*别扭：") and "" or string.gsub(line, "^%s*[-*]%s+", "")
+        item = string.gsub(item, "^%s*%d+[.)]%s+", "")
+        if #out < MORE_SHOW then add(trim(item)) end
+    end
+    return out
+end
+
+-- user 正文：上文 + 当前输入，规则按配置贴在输入前或输入后。带前缀的（jp: / sh: / call: …）说不对
+-- 时还是原来的问法：那不是在转拼音。一个结果可能有好几行，没法一行算一个，所以一次只要一个
+local function build_user_content(cfg, send_text, history_text, instructions, wrong)
+    if wants_proof(send_text, wrong) then return proof_content(send_text, history_text, wrong) end
+    local body = send_text
+    local syllables = syllables_of(send_text)
+    if syllables ~= "" then body = body .. "\n【音节切分参考】：" .. syllables end
+    if history_text ~= "" then
+        body = string.format("【历史输入】：%s\n【当前输入】：%s", history_text, body)
+    end
+    if instructions ~= "" then
+        local pos = position_of(cfg)
+        if pos == "user_before" then body = instructions .. "\n\n" .. body end
+        if pos == "user_after" then body = body .. "\n\n" .. instructions end
+    end
+    if wrong and #wrong > 0 then
+        body = body .. "\n\n【用户说这些结果不对】：\n" .. wrong_list(wrong)
+            .. "\n请重新给一个不同的结果。只输出结果本身，不要解释。"
+    end
     return body
 end
 
@@ -1305,7 +1484,7 @@ local function extract_reply(protocol, response)
     return text, nil, usage, truncated
 end
 
-local function ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo)
+local function ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo, wrong, hotter)
     if not profile.api_url or profile.api_url == "" then return nil, "API 地址为空，请配置" end
     if not profile.api_key or profile.api_key == "" then return nil, "API Key 为空，请配置" end
     if not profile.model or profile.model == "" then return nil, "模型为空，请配置" end
@@ -1313,8 +1492,10 @@ local function ask_http_backend(cfg, profile_id, profile, send_text, history_tex
     local protocol = effective_protocol(profile)
     local instructions = prefix_instructions(cfg, pinfo)
     local core, extra = compose_system(cfg, send_text, pinfo, instructions)
-    local user_content = build_user_content(cfg, send_text, history_text, instructions)
+    if wants_proof(send_text, wrong) then core = PROOF_PROMPT end
+    local user_content = build_user_content(cfg, send_text, history_text, instructions, wrong)
     local body = build_body(cfg, profile, protocol, core, extra, user_content, send_text, pinfo)
+    if hotter and type(body.temperature) == "number" then body.temperature = math.max(body.temperature, 1.0) end
     local body_json = json.encode(body)
 
     local response, err = http_request(cfg, profile, protocol, body_json)
@@ -1356,6 +1537,19 @@ local function yield_error(seg, text, msg)
     yield(llm_candidate(seg, text, "❌ " .. tostring(msg)))
 end
 
+-- 最近一次显示的结果。processor 靠 input 认出编码区还是那一句，把 again 置上再让 Rime 重新
+-- 翻译；translator 看到 again 就把 list 挪进 wrong，带着它们重新问
+--   key 缓存键 / input 编码区 / list 正显示的结果 / note 第一个的注释 / partial 是被截断的
+--   wrong 用户说不对的结果，不再显示；wrong.rime 是 Rime 自己拼的整句
+local last = { list = {}, wrong = {} }
+
+-- 等答案时输入法是冻住的，这期间连按的键会排队，答案一出来就全到了；隔这么久才算是看过答案之后按的
+local AGAIN_GUARD_MS = 400
+local function now_ms()
+    if rime_api and rime_api.get_time_ms then return rime_api.get_time_ms() end
+    return os.time() * 1000
+end
+
 local function translator_func(input, seg, env)
     local ctx = env.engine.context
     local cfg, cfg_err = load_config()
@@ -1385,6 +1579,7 @@ local function translator_func(input, seg, env)
         return
     end
 
+    local typed = send_text
     if input_scheme_of(env) == "flypy" then send_text = expand_flypy(cfg, send_text) end
 
     send_text = string.gsub(send_text, "[\\/]", "、")
@@ -1394,12 +1589,18 @@ local function translator_func(input, seg, env)
     -- 免得 Rime 重建菜单时重复提问（转后台的那句尤其不能再问一遍）
     local chat_text = chat_text_of(cfg, send_text)
     if chat_text then
-        local history_text = table.concat(commit_history, "")
-        local cache_key = table.concat({ "miyu-chat", chat_text, history_text }, "\0")
-        local cached = cache_get(cache_key)
+        local cache_key = table.concat({ "miyu-chat", chat_text, "#" .. commit_seq }, "\0")
+        -- 聊天只在失败时能「再来一次」：答过的话已经进了会话，再发一遍会变成重复提问
+        local function fail(msg)
+            yield_error(seg, chat_text, msg)
+            last = { key = cache_key, input = input, list = {}, wrong = {}, shown_at = now_ms() }
+        end
+        local again = last.key == cache_key and last.again
+        last = { list = {}, wrong = {} }
+        local cached = not again and cache_get(cache_key)
         if cached then
             if string.sub(cached, 1, 1) == ERR_MARK then
-                yield_error(seg, chat_text, string.sub(cached, 2))
+                fail(string.sub(cached, 2))
             elseif string.sub(cached, 1, 1) == BG_MARK then
                 yield(llm_candidate(seg, chat_text, "⏳ " .. string.sub(cached, 2)))
             else
@@ -1417,7 +1618,7 @@ local function translator_func(input, seg, env)
         else
             local msg = tostring(err or "未知错误")
             cache_put(cache_key, ERR_MARK .. msg, ERROR_TTL)
-            yield_error(seg, chat_text, msg)
+            fail(msg)
         end
         return
     end
@@ -1437,7 +1638,7 @@ local function translator_func(input, seg, env)
     -- 前缀只判断"出现了哪几个"，它们的语义仍然写在提示词里由模型理解
     local pinfo = analyze_prefix(cfg, send_text)
     local name = profile.name or "AI"
-    local history_text = table.concat(commit_history, "")
+    local history_text = recent_history(cfg)
     local history_key = history_text
     if not history_wanted(cfg, pinfo) then
         -- 不带上文的请求（call: / cmd: / sh:）用上屏次数当键：同一次输入里重建菜单照样命中，
@@ -1448,46 +1649,111 @@ local function translator_func(input, seg, env)
     -- config_stamp：在 TUI 里改了任何配置，内存里的旧答案就作废，调提示词时能马上看到效果
     local cache_key = table.concat({ profile_id, tostring(profile.model), tostring(profile.request_extra),
         tostring(want_base64), tostring(cfg.config_stamp), send_text, history_key }, "\0")
-    local cached = cache_get(cache_key)
-    if cached then
-        if string.sub(cached, 1, 1) == ERR_MARK then
-            yield_error(seg, send_text, string.sub(cached, 2))
-        else
-            yield(llm_candidate(seg, cached, "✨ " .. name))
+    -- 没装 processor 的旧接法不会重置 last，每次都当新的一句
+    if last.key ~= cache_key or armed ~= input then last = { key = cache_key, list = {}, wrong = {} } end
+    local again = last.again
+    last.again, last.input, last.base64 = nil, input, want_base64
+    local wrong = last.wrong
+
+    if disk_cache_usable(cfg, send_text, pinfo.count) then
+        -- 带上提示词/词库的指纹：改了提示词之后旧答案自然失效，不会拿旧的糊弄人
+        last.disk_key = table.concat({ profile_id, tostring(profile.model),
+            tostring(profile.request_extra), tostring(cfg.prompt_stamp), send_text }, "\0")
+    end
+
+    -- 两层缓存和 last 里都是模型原话，base64 编码只在显示时做
+    local function show(list, note)
+        last.list, last.note = list, note
+        for i, text in ipairs(list) do
+            yield(llm_candidate(seg, want_base64 and base64_encode(text) or text, "✨ " .. name .. (i == 1 and note or "")))
         end
+        last.shown_at = now_ms()
+    end
+    local function fail(msg)
+        last.list, last.note = {}, nil
+        yield_error(seg, send_text, msg)
+        last.shown_at = now_ms()
+    end
+
+    if again then
+        -- 用户说不对：从列表和缓存里都拿掉。被截断的是没答完，不算答错，重问就行
+        if #last.list > 0 and not last.partial then
+            for _, text in ipairs(last.list) do wrong[#wrong + 1] = text end
+            if wants_proof(send_text, wrong) and not wrong.rime then
+                wrong.rime = rime_sentence(env, typed)
+                for _, text in ipairs(wrong) do
+                    if text == wrong.rime then wrong.rime = "" end
+                end
+            end
+            if last.disk_key then disk_cache_drop(cfg, last.disk_key) end
+        end
+        cache_drop(cache_key)
+        last.list, last.partial = {}, nil
+    elseif #last.list > 0 then
+        show(last.list, last.note)
         return
     end
 
-    -- 跨会话缓存收的是模型原话，base64 编码在这之后做
-    local disk_key, text, err, truncated
-    if disk_cache_usable(cfg, send_text, pinfo.count) then
-        -- 带上提示词/词库的指纹：改了提示词之后旧答案自然失效，不会拿旧的糊弄人
-        disk_key = table.concat({ profile_id, tostring(profile.model),
-            tostring(profile.request_extra), tostring(cfg.prompt_stamp), send_text }, "\0")
-        text = disk_cache_get(cfg, disk_key)
+    local cached = cache_get(cache_key)
+    if cached then
+        if string.sub(cached, 1, 1) == ERR_MARK then fail(string.sub(cached, 2)) else show({ cached }) end
+        return
     end
-    local from_disk = text ~= nil
 
+    local text, err, truncated
+    if last.disk_key and not again and #wrong == 0 then text = disk_cache_get(cfg, last.disk_key) end
+    local from_disk = text ~= nil
+    local is_cli = CLI_PROTOCOLS[profile.protocol or ""]
     if not from_disk then
-        if CLI_PROTOCOLS[profile.protocol or ""] then
-            text, err = ask_cli_backend(cfg, profile_id, profile, send_text, history_text)
+        if is_cli then
+            text, err = ask_cli_backend(cfg, profile_id, profile, send_text, history_text, wrong)
         else
-            text, err, truncated = ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo)
+            text, err, truncated = ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo, wrong)
         end
     end
 
+    local list = {}
     if text and text ~= "" then
-        -- 被截断的半句话不落盘，内存里也只留几秒，重打一次就会重新问
-        if disk_key and not from_disk and not truncated then disk_cache_put(cfg, disk_key, text) end
-        if want_base64 then text = base64_encode(text) end
-        cache_put(cache_key, text, truncated and ERROR_TTL or nil)
-        yield(llm_candidate(seg, text, "✨ " .. name .. (from_disk and " ·缓存" or "") .. (truncated and " ⚠ 不完整" or "")))
+        if #wrong == 0 then
+            list = { text }
+            -- 被截断的半句话不落盘，内存里也只留几秒，重打一次就会重新问
+            if last.disk_key and not from_disk and not truncated then disk_cache_put(cfg, last.disk_key, text) end
+            cache_put(cache_key, text, truncated and ERROR_TTL or nil)
+        else
+            -- 换来的不一定对，先不进缓存；用户真选了哪个，上屏时由 keep_chosen_answer 记
+            list = parse_more(text, pinfo.count > 0, wrong)
+            if #list == 0 and not is_cli then
+                -- 全是说过不对的：原样再问多半还是这几个，提高随机性再问一次。平时不这么做，
+                -- 随机性一高，头一批就开始胡来
+                text, err, truncated = ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo, wrong, true)
+                list = parse_more(text or "", pinfo.count > 0, wrong)
+            end
+            if not err then err = "模型给的还是那几个，再按一次重试" end
+        end
+    end
+    if #list > 0 then
+        last.partial = truncated
+        show(list, (from_disk and " ·缓存" or "") .. (truncated and " ⚠ 不完整" or ""))
     else
         -- 失败也进缓存（5 秒）：Rime 重建候选菜单时不会把同一个失败请求再发一遍
         local msg = tostring(err or "未知错误")
         cache_put(cache_key, ERR_MARK .. msg, ERROR_TTL)
-        yield_error(seg, send_text, msg)
+        fail(msg)
     end
+end
+
+-- 换过之后上屏的那个才是对的，记进缓存，下次打同一句直接出它
+local function keep_chosen_answer(cfg, committed)
+    if #last.wrong > 0 and not last.partial then
+        for _, text in ipairs(last.list) do
+            if committed == (last.base64 and base64_encode(text) or text) then
+                cache_put(last.key, text)
+                if last.disk_key then disk_cache_put(cfg, last.disk_key, text) end
+                break
+            end
+        end
+    end
+    last = { list = {}, wrong = {} }
 end
 
 local function translator_init(env)
@@ -1495,6 +1761,7 @@ local function translator_init(env)
         local text = ctx:get_commit_text()
         if text and text ~= "" and string.match(text, "%S") then
             local cfg = load_config()
+            if cfg then keep_chosen_answer(cfg, text) end
             local max_bytes = (cfg and tonumber(cfg.max_history_bytes)) or 240
             push_history(text, max_bytes)
         end
@@ -1506,7 +1773,7 @@ local function translator_fini(env)
 end
 
 -- ==============================================================================
--- processor：截获触发词的最后一个字符
+-- processor：截获触发词的最后一个字符；答案已经出来时，同一个键是「不对，换几个」
 -- ==============================================================================
 local function processor_func(key, env)
     if key:release() then return kNoop end
@@ -1523,6 +1790,14 @@ local function processor_func(key, env)
 
     local input = ctx.input
     local caret = ctx.caret_pos
+    if caret == #input and last.shown_at and last.input == input and ctx:get_property(PROP_ARMED) == input then
+        if now_ms() - last.shown_at >= AGAIN_GUARD_MS then
+            trace("processor: again", input)
+            last.again = true
+            ctx:refresh_non_confirmed_composition()
+        end
+        return kAccepted
+    end
     local head = string.sub(input, 1, caret)
     local tail = string.sub(input, caret + 1)
     local prefix = string.sub(trigger, 1, -2)
@@ -1531,6 +1806,7 @@ local function processor_func(key, env)
     local armed_text = string.sub(head, 1, #head - #prefix) .. tail
     if armed_text == "" then return kNoop end
 
+    last = { list = {}, wrong = {} }   -- 重新呼叫就从头来
     trace("processor: arming", armed_text, "input=", input, "caret=", caret)
     ctx:set_property(PROP_ARMED, armed_text)
     ctx:pop_input(#prefix)   -- 触发 update → 重新翻译，translator 看到 property 后发请求
@@ -1578,6 +1854,8 @@ return {
     _compose_system = compose_system,
     _prefix_instructions = prefix_instructions,
     _build_user_content = build_user_content,
+    _syllables_of = syllables_of,
+    _proof_prompt = PROOF_PROMPT,
     _split_known = split_known,
     _vocab_text = vocab_text,
     _history_wanted = history_wanted,

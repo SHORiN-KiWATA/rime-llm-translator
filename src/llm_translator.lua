@@ -574,8 +574,24 @@ end
 -- ==============================================================================
 local commit_history = {}
 local current_history_bytes = 0
+local commit_seq = 0   -- 上屏次数；不带上文的请求拿它当缓存键，见 translator_func
+
+-- 只留末尾 max_bytes 字节，切口落在 UTF-8 字符边界上
+local function utf8_tail(text, max_bytes)
+    if #text <= max_bytes then return text end
+    local i = #text - max_bytes + 1
+    while i <= #text do
+        local b = string.byte(text, i)
+        if b < 0x80 or b >= 0xC0 then break end
+        i = i + 1
+    end
+    return string.sub(text, i)
+end
 
 local function push_history(text, max_bytes)
+    commit_seq = commit_seq + 1
+    -- 单句就超出容量时留它的后半截；整句丢掉的话，刚打完一个长句反而没有上文了
+    text = utf8_tail(text, max_bytes)
     table.insert(commit_history, text)
     current_history_bytes = current_history_bytes + #text
     while current_history_bytes > max_bytes and #commit_history > 0 do
@@ -594,10 +610,9 @@ local reply_cache = { order = {}, map = {} }
 local function cache_get(key)
     local entry = reply_cache.map[key]
     if type(entry) ~= "table" then return nil end
-    if entry.exp and os.time() > entry.exp then
-        reply_cache.map[key] = nil
-        return nil
-    end
+    -- 过期的留在原位等 cache_put 覆盖：只清 map 不清 order 的话，同一个键会在 order 里
+    -- 排两次队，先出队的那次会把后来的好答案一起带走
+    if entry.exp and os.time() > entry.exp then return nil end
     return entry.v
 end
 
@@ -848,12 +863,18 @@ local function vocab_text(cfg, text)
     if type(v) ~= "table" then return cfg.vocab_prompt or "" end
     local pick = cfg.vocab_inject ~= "always" and type(text) == "string"
     local low = pick and string.lower(text) or ""
+    -- 双拼展开后音节之间有空格，`yi huan` 也要能命中词库里的 `yihuan`
+    local packed = string.gsub(low, " ", "")
+    local function hit(word)
+        word = string.lower(word)
+        return string.find(low, word, 1, true) or string.find(packed, word, 1, true)
+    end
     local terms, maps = {}, {}
     for _, w in ipairs(v.terms or {}) do
-        if not pick or string.find(low, string.lower(w), 1, true) then terms[#terms + 1] = w end
+        if not pick or hit(w) then terms[#terms + 1] = w end
     end
     for _, kv in ipairs(v.maps or {}) do
-        if not pick or string.find(low, string.lower(kv[1]), 1, true) then maps[#maps + 1] = kv end
+        if not pick or hit(kv[1]) then maps[#maps + 1] = kv end
     end
     if #terms == 0 and #maps == 0 then return "" end
     local out = { "\n" .. (v.title or "# 用户词库") }
@@ -1200,9 +1221,10 @@ end
 -- 流式响应拼回一个非流式的响应对象，后面的解析原样复用。Zen 那条线必须
 -- stream:true（见 zen_lower_body），别的节点也可能被 request_extra 开成流式。
 local function collapse_sse(response)
-    local parts, usage, err = {}, nil, nil
+    local parts, usage, err, finish = {}, nil, nil, nil
     for line in string.gmatch(response, "[^\r\n]+") do
         local payload = string.match(line, "^data:%s*(.*)$")
+        if payload == "[DONE]" then finish = finish or "stop" end
         if payload and payload ~= "" and payload ~= "[DONE]" then
             local ok, frame = pcall(json.decode, payload)
             if ok and type(frame) == "table" then
@@ -1210,6 +1232,7 @@ local function collapse_sse(response)
                 -- 用量只在最后一帧，后来的覆盖前面的
                 if type(frame.usage) == "table" then usage = frame.usage end
                 local choice = type(frame.choices) == "table" and frame.choices[1]
+                if type(choice) == "table" and type(choice.finish_reason) == "string" then finish = choice.finish_reason end
                 local delta = type(choice) == "table" and choice.delta
                 local content = type(delta) == "table" and delta.content
                 if type(content) == "string" then parts[#parts + 1] = content end
@@ -1219,7 +1242,8 @@ local function collapse_sse(response)
     return {
         error = err,
         usage = usage,
-        choices = { { message = { content = table.concat(parts) } } },
+        -- 既没有 finish_reason 也没有 [DONE]：流在半路断了（超时、掉线），按截断处理
+        choices = { { message = { content = table.concat(parts) }, finish_reason = finish or "length" } },
     }
 end
 
@@ -1238,7 +1262,7 @@ local function decode_response(response)
     return data
 end
 
--- 从响应里取正文；返回 (text, err, usage)
+-- 从响应里取正文；返回 (text, err, usage, truncated)
 local function extract_reply(protocol, response)
     local data = decode_response(response)
     if not data then
@@ -1250,8 +1274,9 @@ local function extract_reply(protocol, response)
     elseif type(data.error) == "string" then
         return nil, "API 错误: " .. short(data.error, 60)
     end
-    local parts = {}
+    local parts, truncated = {}, false
     if protocol == "anthropic" then
+        truncated = data.stop_reason == "max_tokens"
         if type(data.content) == "table" then
             for _, block in ipairs(data.content) do
                 if type(block) == "table" and block.type == "text" and type(block.text) == "string" then
@@ -1261,6 +1286,7 @@ local function extract_reply(protocol, response)
         end
     else
         local choice = type(data.choices) == "table" and data.choices[1]
+        truncated = type(choice) == "table" and choice.finish_reason == "length"
         local message = type(choice) == "table" and choice.message
         local content = type(message) == "table" and message.content
         if type(content) == "string" then
@@ -1276,7 +1302,7 @@ local function extract_reply(protocol, response)
     local usage = extract_usage(protocol, data)
     local text = strip_think(table.concat(parts, ""))
     if text == "" then return nil, "空回复", usage end
-    return text, nil, usage
+    return text, nil, usage, truncated
 end
 
 local function ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo)
@@ -1297,9 +1323,9 @@ local function ask_http_backend(cfg, profile_id, profile, send_text, history_tex
         "【发出的 JSON】", body_json, "",
         "【收到的 Raw 返回】", tostring(response or err or "nil"),
     }
-    local text, rerr, usage
+    local text, rerr, usage, truncated
     if not err and response ~= "" then
-        text, rerr, usage = extract_reply(protocol, response)
+        text, rerr, usage, truncated = extract_reply(protocol, response)
         if usage then
             lines[#lines + 1] = ""
             lines[#lines + 1] = string.format(
@@ -1311,7 +1337,7 @@ local function ask_http_backend(cfg, profile_id, profile, send_text, history_tex
     debug_log(cfg, lines)
     if err then return nil, err end
     if response == "" then return nil, "⏳ 请求超时无响应" end
-    return text, rerr
+    return text, rerr, truncated
 end
 
 -- ==============================================================================
@@ -1372,7 +1398,9 @@ local function translator_func(input, seg, env)
         local cache_key = table.concat({ "miyu-chat", chat_text, history_text }, "\0")
         local cached = cache_get(cache_key)
         if cached then
-            if string.sub(cached, 1, 1) == BG_MARK then
+            if string.sub(cached, 1, 1) == ERR_MARK then
+                yield_error(seg, chat_text, string.sub(cached, 2))
+            elseif string.sub(cached, 1, 1) == BG_MARK then
                 yield(llm_candidate(seg, chat_text, "⏳ " .. string.sub(cached, 2)))
             else
                 yield(llm_candidate(seg, cached, "✨ Miyu"))
@@ -1387,7 +1415,9 @@ local function translator_func(input, seg, env)
             cache_put(cache_key, text)
             yield(llm_candidate(seg, text, "✨ Miyu"))
         else
-            yield_error(seg, chat_text, err or "未知错误")
+            local msg = tostring(err or "未知错误")
+            cache_put(cache_key, ERR_MARK .. msg, ERROR_TTL)
+            yield_error(seg, chat_text, msg)
         end
         return
     end
@@ -1408,10 +1438,16 @@ local function translator_func(input, seg, env)
     local pinfo = analyze_prefix(cfg, send_text)
     local name = profile.name or "AI"
     local history_text = table.concat(commit_history, "")
-    if not history_wanted(cfg, pinfo) then history_text = "" end
+    local history_key = history_text
+    if not history_wanted(cfg, pinfo) then
+        -- 不带上文的请求（call: / cmd: / sh:）用上屏次数当键：同一次输入里重建菜单照样命中，
+        -- 上过屏之后再问同一句就重新生成，不会一直拿旧答案
+        history_text, history_key = "", "#" .. commit_seq
+    end
 
+    -- config_stamp：在 TUI 里改了任何配置，内存里的旧答案就作废，调提示词时能马上看到效果
     local cache_key = table.concat({ profile_id, tostring(profile.model), tostring(profile.request_extra),
-        tostring(want_base64), send_text, history_text }, "\0")
+        tostring(want_base64), tostring(cfg.config_stamp), send_text, history_key }, "\0")
     local cached = cache_get(cache_key)
     if cached then
         if string.sub(cached, 1, 1) == ERR_MARK then
@@ -1423,7 +1459,7 @@ local function translator_func(input, seg, env)
     end
 
     -- 跨会话缓存收的是模型原话，base64 编码在这之后做
-    local disk_key, text, err
+    local disk_key, text, err, truncated
     if disk_cache_usable(cfg, send_text, pinfo.count) then
         -- 带上提示词/词库的指纹：改了提示词之后旧答案自然失效，不会拿旧的糊弄人
         disk_key = table.concat({ profile_id, tostring(profile.model),
@@ -1436,15 +1472,16 @@ local function translator_func(input, seg, env)
         if CLI_PROTOCOLS[profile.protocol or ""] then
             text, err = ask_cli_backend(cfg, profile_id, profile, send_text, history_text)
         else
-            text, err = ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo)
+            text, err, truncated = ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo)
         end
     end
 
     if text and text ~= "" then
-        if disk_key and not from_disk then disk_cache_put(cfg, disk_key, text) end
+        -- 被截断的半句话不落盘，内存里也只留几秒，重打一次就会重新问
+        if disk_key and not from_disk and not truncated then disk_cache_put(cfg, disk_key, text) end
         if want_base64 then text = base64_encode(text) end
-        cache_put(cache_key, text)
-        yield(llm_candidate(seg, text, "✨ " .. name .. (from_disk and " ·缓存" or "")))
+        cache_put(cache_key, text, truncated and ERROR_TTL or nil)
+        yield(llm_candidate(seg, text, "✨ " .. name .. (from_disk and " ·缓存" or "") .. (truncated and " ⚠ 不完整" or "")))
     else
         -- 失败也进缓存（5 秒）：Rime 重建候选菜单时不会把同一个失败请求再发一遍
         local msg = tostring(err or "未知错误")

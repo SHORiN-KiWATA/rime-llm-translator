@@ -1299,8 +1299,10 @@ def vocab_block(vocab, text=None):
     mappings = {str(k): str(v) for k, v in ((vocab or {}).get("mappings") or {}).items() if str(k).strip()}
     if text is not None:
         low = str(text).lower()
-        terms = [x for x in terms if x.lower() in low]
-        mappings = {k: v for k, v in mappings.items() if k.lower() in low}
+        # 双拼展开后音节之间有空格，`yi huan` 也要能命中词库里的 `yihuan`
+        packed = low.replace(" ", "")
+        terms = [x for x in terms if x.lower() in low or x.lower() in packed]
+        mappings = {k: v for k, v in mappings.items() if k.lower() in low or k.lower() in packed}
     if not terms and not mappings:
         return ""
     lines = ["", VOCAB_TITLE]
@@ -1943,7 +1945,7 @@ def run_chat(argv):
         user_text = sys.stdin.read().strip()
     if not user_text:
         print("ERR: empty input"); return 1
-    state = load_state()
+    state = load_state(external=False)
     settings = state.get("settings", {})
     session = settings.get("miyu_session", DEFAULT_MIYU_SESSION)
     wait = _settings_float(settings, "miyu_wait", DEFAULT_MIYU_WAIT)
@@ -1975,7 +1977,9 @@ def run_ask(argv):
         user_text = sys.stdin.read().strip()
     if not user_text:
         print("ERR: empty input"); return 1
-    state = load_state()
+    state = load_state(external=False)
+    if (profile_id or state.get("active_profile", "")) not in state.get("profiles", {}):
+        state = load_state()  # 自动导入的节点可能还没存进 state.json
     profile_id = profile_id or state.get("active_profile", "")
     profile = state.get("profiles", {}).get(profile_id)
     if not isinstance(profile, dict):
@@ -2173,25 +2177,46 @@ def migrate_state(data, default_state):
     return data
 
 
-def load_state():
+_STATE_UNREADABLE = False
+
+
+def load_state(external=True):
+    """external=False 跳过本机 CLI 探测和 LiteMiyu / Miyu 导入（要起子进程、要解析好几 MB 的模型目录）；
+    ask / chat 每次都是输入法在等着，用不上那些。"""
+    global _STATE_UNREADABLE
+    sync = sync_external_profiles if external else (lambda state: state)
     default_state = get_default_state()
     if not os.path.exists(STATE_FILE):
-        return sync_external_profiles(migrate_state(json.loads(json.dumps(default_state)), default_state))
+        return sync(migrate_state(json.loads(json.dumps(default_state)), default_state))
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("state.json is not an object")
-        return sync_external_profiles(migrate_state(data, default_state))
+        return sync(migrate_state(data, default_state))
     except Exception:
-        return sync_external_profiles(migrate_state(json.loads(json.dumps(default_state)), default_state))
+        _STATE_UNREADABLE = True  # 下次保存会盖掉它，save_state 看到这个标记会先留一份
+        return sync(migrate_state(json.loads(json.dumps(default_state)), default_state))
 
 
 def save_state(state, export=True):
     """写 state.json；默认顺手导出 config.lua，保证两条线（HTTP 读 config.lua、CLI 读 state.json）一致。"""
+    global _STATE_UNREADABLE
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=4)
+    if _STATE_UNREADABLE and os.path.exists(STATE_FILE):
+        backup_file(STATE_FILE, quiet=True)  # 多半是手改时写错了一个逗号，密钥都还在里面
+    _STATE_UNREADABLE = False
+    # 先写临时文件再替换：中途断掉不会留下半个文件，mkstemp 建出来就是 0600（里面有密钥）。
+    # realpath：state.json 是指向 dotfiles 仓库的软链接时，换的是它指着的那个文件
+    target = os.path.realpath(STATE_FILE)
+    fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".json", dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=4)
+        os.replace(tmp, target)
+    except BaseException:
+        os.unlink(tmp)
+        raise
     if export:
         try:
             export_to_lua(state)
@@ -2272,7 +2297,7 @@ def export_to_lua(state):
         f"{{ {lua_str(k)}, {lua_str(v)} }}"
         for k, v in (state.get("vocab", {}).get("mappings") or {}).items() if str(k).strip()
     )
-    os.makedirs(CACHE_DIR, exist_ok=True)
+    ensure_private_dir(CACHE_DIR)  # 里面有配置备份（带密钥）、打过的句子和聊天记录
 
     profiles_str = ""
     for pid, p in state.get("profiles", {}).items():
@@ -2351,6 +2376,8 @@ return {{
     debug_log = {lua_str(DEBUG_LOG)},
 }}
 """
+    config_stamp = hashlib.sha1(lua_code.encode("utf-8")).hexdigest()[:12]
+    lua_code = lua_code.replace("\nreturn {\n", f"\nreturn {{\n    config_stamp = {lua_str(config_stamp)},\n", 1)
     os.makedirs(CONFIG_DIR, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".lua", dir=CONFIG_DIR)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -2371,13 +2398,15 @@ L_WARN = f"{C_YLW}[WARN]{C_RES}   "
 L_ERR  = f"{C_RED}[ERROR]{C_RES}  "
 L_SKIP = f"{C_GRY}[SKIP]{C_RES}   "
 
-def backup_file(filepath):
+def backup_file(filepath, quiet=False):
     if not os.path.exists(filepath): return
+    ensure_private_dir(CACHE_DIR)
     os.makedirs(BACKUP_DIR, exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     basename = os.path.basename(filepath)
     backup_path = os.path.join(BACKUP_DIR, f"{basename}.{timestamp}.bak")
     shutil.copy2(filepath, backup_path)
+    if quiet: return
     print(f"{L_INFO} " + t("cli_bk_create", backup_path))
 
 def restart_fcitx5():
@@ -2471,9 +2500,9 @@ def schema_patch_entries(schema_id):
          "recognizer/patterns/llm_pinyin", '"^[a-z][a-z.,?\'!:<>/\\\\\\\\]*$"'),
     ]
 
-def schema_patch_block(schema_id, indent="  "):
+def schema_patch_block(schema_id, indent="  ", entries=None):
     lines = []
-    for comment, key, value in schema_patch_entries(schema_id):
+    for comment, key, value in entries or schema_patch_entries(schema_id):
         if comment:
             lines.append(f"{indent}{comment}")
         lines.append(f'{indent}"{key}": {value}')
@@ -2566,6 +2595,24 @@ def _with_char_before(line, char, required):
     return head + ":" + spaces + quote + value + quote + suffix, True
 
 
+def _own_slots(content, entries):
+    """`…/@before 0` 已经被用户自己的组件占了，就把本项目那条挪到第一个空位，不去覆盖它。"""
+    result = []
+    for comment, key, value in entries:
+        base, sep, _ = key.partition("/@before ")
+        if sep:
+            taken = {}
+            for match in re.finditer(r"^[ \t]*[\"']?" + re.escape(base + sep) + r"(\d+)[\"']?\s*:(.*)$", content, re.M):
+                taken[int(match.group(1))] = match.group(2)
+            component = value.partition("@")[2]
+            slot = next((n for n, v in sorted(taken.items()) if component in v), None)
+            if slot is None:
+                slot = next(n for n in range(len(taken) + 1) if n not in taken)
+            key = f"{base}{sep}{slot}"
+        result.append((comment, key, value))
+    return result
+
+
 def merge_schema_patch(content, schema_id):
     """把方案补丁并入 custom.yaml 文本；返回 (新文本, 状态)。
 
@@ -2589,12 +2636,12 @@ def merge_schema_patch(content, schema_id):
     content = content[patch.start():end]
     indentation = re.search(r"(?m)^([ \t]+)\S", content)
     block_indent = indentation.group(1) if indentation else "  "
-    entries = schema_patch_entries(schema_id)
+    entries = _own_slots(content, schema_patch_entries(schema_id))
     has_any = any(_entry_line_pattern(key).search(content) for _, key, _ in entries)
     # 用户已经手动写过同名 patch（哪怕没挂 llm_translator）也走增量合并，
     # 免得同一个键在 YAML 里出现两次。
     if "llm_translator" not in content and not has_any:
-        block = schema_patch_block(schema_id, block_indent)
+        block = schema_patch_block(schema_id, block_indent, entries)
         match = re.search(r"^patch:[ \t]*(?:#.*)?$", content, re.M)
         merged = content[:match.end()] + "\n" + block + content[match.end():].lstrip("\n")
         return before + merged + after, "appended"
@@ -3245,11 +3292,10 @@ def normalize_api_url(url, protocol="auto"):
     url = url.strip().rstrip("/")
     if not url: return url
 
+    if url.lower().endswith("/models"): url = url[:-7]
     url_lower = url.lower()
 
     if protocol == "anthropic" or (protocol == "auto" and ("anthropic" in url_lower or "claude" in url_lower)):
-        if url_lower.endswith("/models"):
-            url = url[:-7]
         if not url_lower.endswith("/messages"):
             if url_lower.endswith("/v1"): return url + "/messages"
             return url + "/v1/messages"
@@ -3257,8 +3303,7 @@ def normalize_api_url(url, protocol="auto"):
 
     if "11434" in url_lower:
         if url_lower.endswith("/api/tags"): url = url[:-9]
-        elif url_lower.endswith("/v1/models"): url = url[:-10]
-        elif url_lower.endswith("/models"): url = url[:-7]
+        url_lower = url.lower()
 
         if not url_lower.endswith("/chat/completions"):
             if url_lower.endswith("/v1"): return url + "/chat/completions"
@@ -3267,12 +3312,11 @@ def normalize_api_url(url, protocol="auto"):
         return url
 
     if "generativelanguage" in url_lower:
-        return url
+        return url + "/chat/completions" if url_lower.endswith("/openai") else url
 
     if not url_lower.endswith("/chat/completions"):
-        if url_lower.endswith("/models"):
-            url = url[:-7]
-        if url_lower.endswith("/v1"):
+        # 版本号不一定是 v1：智谱是 /api/paas/v4，火山方舟是 /api/v3
+        if re.search(r"/v\d+$", url_lower):
             return url + "/chat/completions"
         else:
             return url + "/v1/chat/completions"

@@ -191,6 +191,10 @@ class ConfigToolRegressionTests(unittest.TestCase):
         for pid in ("ollama", "lmstudio"):
             self.assertTrue(self.tool.profile_is_usable({**profiles[pid], "model": "m"}), pid)
 
+    def test_shipped_vocab_leaves_common_pinyin_alone(self):
+        vocab = json.loads((ROOT / "src/default_state.json").read_text(encoding="utf-8"))["vocab"]
+        self.assertEqual(self.tool.vocab_block(vocab, "wodediannaopaodehenkuai"), "")
+
     def test_vocab_matches_expanded_flypy(self):
         vocab = {"terms": [], "mappings": {"yihuan": "异环"}}
         self.assertIn("异环", self.tool.vocab_block(vocab, "yi huan"))

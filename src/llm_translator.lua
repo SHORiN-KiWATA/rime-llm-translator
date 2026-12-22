@@ -1631,7 +1631,7 @@ local function translator_func(input, seg, env)
     local profile_id = cfg.active_profile or ""
     local profile = cfg.profiles and cfg.profiles[profile_id]
     if not profile then
-        yield_error(seg, send_text, profile_id == "" and "还没有可用的模型，请运行 rime-llm-config 配置" or "找不到节点: " .. tostring(profile_id))
+        yield_error(seg, send_text, profile_id == "" and "没有可用的模型，请运行 rime-llm-config 进行配置" or "找不到节点: " .. tostring(profile_id))
         return
     end
 
@@ -1728,7 +1728,7 @@ local function translator_func(input, seg, env)
                 text, err, truncated = ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo, wrong, true)
                 list = parse_more(text or "", pinfo.count > 0, wrong)
             end
-            if not err then err = "模型给的还是那几个，再按一次重试" end
+            if not err then err = "模型没有给出新的候选，可以再按一次重试" end
         end
     end
     if #list > 0 then

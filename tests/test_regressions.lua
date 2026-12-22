@@ -139,7 +139,7 @@ calls = 0; retranslate(); check("a menu rebuild does not re-ask", calls == 0 and
 shift = shift + 1; reply = "己"; press("v")
 check("the whole batch is replaced", texts() == "己" and last:find("--wrong '甲' --wrong '乙' --wrong '丙' --wrong '丁' ", 1, true), last)
 shift = shift + 1; reply = "甲\n己"; press("v")
-check("a CLI that only repeats itself is reported", calls == 1 and #shown == 1 and shown[1].comment:find("还是那几个", 1, true), shown[1].comment)
+check("a CLI that only repeats itself is reported", calls == 1 and #shown == 1 and shown[1].comment:find("没有给出新的候选", 1, true), shown[1].comment)
 shift = shift + 1; reply = "ERR: down"; press("v")
 check("a failure is shown", shown[1].comment:find("down", 1, true), shown[1].comment)
 shift = shift + 1; reply = "庚"; press("v")

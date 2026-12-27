@@ -28,6 +28,8 @@ def load_config_tool():
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    talks = []
+
     def log_message(self, *args):
         pass
 
@@ -39,10 +41,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         case = self.path.strip("/")
         self.send_response(200)
-        if case in ("length", "json", "parrot"):
+        if case in ("length", "json", "parrot", "talk"):
             text, finish = ("半句话", "length") if case == "length" else ("整句话", "stop")
             if case == "parrot":
                 text = "新花样" if request["temperature"] >= 1 else "老样子"
+            if case == "talk":
+                text = f"别扭：某处\n第{len(self.talks)}批"
+                finish = "length" if "yijieduan" in request["messages"][1]["content"] else "stop"
+                self.talks.append(request)
             body = json.dumps({"choices": [{"message": {"content": text}, "finish_reason": finish}]}).encode()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -75,13 +81,14 @@ local function read(name, default)
     local s = f:read("*a"); f:close(); return s
 end
 local profiles = { cli = { name = "cli", protocol = "codex", model = "m" } }
-for _, id in ipairs({ "timeout", "dropped", "length", "stream", "json", "parrot" }) do
+for _, id in ipairs({ "timeout", "dropped", "length", "stream", "json", "parrot", "talk" }) do
     profiles[id] = { name = id, protocol = "openai-chat", model = "m", api_key = "k",
         api_url = "http://127.0.0.1:%d/" .. id }
 end
 return { active_profile = read("active", "json"), config_stamp = read("stamp", "initial"), profiles = profiles,
     history_minutes = tonumber(read("minutes", "10")), temperature = 0.1,
-    ai_trigger = "vv", miyu_prefix = "miyu:", prompt_core = "p", prompt_rules = {}, rule_words = { "call" },
+    ai_trigger = "vv", miyu_prefix = "miyu:", prompt_core = "p", rule_words = { "call", "jp" },
+    prompt_rules = { jp = "- 只输出日文" }, prefix_position = read("position", "user_after"),
     no_history_prefixes = { "call" }, reply_cache_file = dir .. "/replies.json", max_time = 1.0,
     max_history_bytes = 120, tmp_dirs = { dir } }
 """ % (json.dumps(temp), server.server_port), encoding="utf-8")
@@ -91,6 +98,24 @@ return { active_profile = read("active", "json"), config_stamp = read("stamp", "
                                     env=env, text=True, capture_output=True, timeout=60)
             server.shutdown()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.check_talks(load_config_tool())
+
+    def check_talks(self, tool):
+        first, *again, plain, other, _, in_system, half, retry = Handler.talks
+        self.assertEqual([len(t["messages"]) for t in (first, *again)], [2, 2, 4, 6, 8, 8])
+        self.assertEqual([t["temperature"] for t in (first, *again)], [0.1, 0.1, 0.7, 0.7, 0.7, 0.7])
+        for earlier, later in zip(again[:3], again[1:4]):   # 前面的内容一字不变，供应商的前缀缓存才用得上
+            self.assertEqual(later["messages"][:len(earlier["messages"])], earlier["messages"])
+        self.assertEqual(again[3]["messages"][2:4], [{"role": "assistant", "content": "别扭：某处\n第1批"},
+                                                     {"role": "user", "content": tool.PROOF_AGAIN}])
+        # 第 5 次：最早那一轮收进开头的列表
+        self.assertIn("- 第1批\n", again[4]["messages"][1]["content"])
+        self.assertEqual(again[4]["messages"][2]["content"], "别扭：某处\n第2批")
+        # 带前缀的接着原来的问题往下问，不换成校对
+        self.assertEqual(other["messages"][:2], plain["messages"])
+        self.assertEqual(other["messages"][3], {"role": "user", "content": "- 只输出日文\n\n" + tool.OTHER_AGAIN})
+        self.assertEqual(in_system["messages"][3]["content"], tool.OTHER_AGAIN)
+        self.assertEqual(half["messages"], retry["messages"])   # 被截断的不算答错，原样重问
 
 
 class ConfigToolRegressionTests(unittest.TestCase):
@@ -168,6 +193,17 @@ class ConfigToolRegressionTests(unittest.TestCase):
             self.assertEqual(self.tool.run_ask(["--profile", "mine", "--wrong", "甲", "--wrong", "乙",
                                                 "--syllables", "ni hao", "--rime", "拟好", "nihao"]), 0)
         self.assertEqual(complete.call_args.args[2], "拼音：nihao\n切分：ni hao\n本地词库逐词拼的（个别词可能对，整句常不通）：拟好\n转错的结果：\n- 甲\n- 乙\n\n" + self.tool.PROOF_ASK)
+        # 接着猜：本机 CLI 一次只收一段文字，前几轮对话写在后面
+        for text, extra, again in (("nihao", ["--wrong", "甲"], self.tool.PROOF_AGAIN),
+                                   ("jp:nihao", [], self.tool.request_instructions(state, "jp:nihao") + "\n\n" + self.tool.OTHER_AGAIN)):
+            with mock.patch.object(self.tool, "cli_complete", return_value="你好") as complete, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.tool.run_ask(["--profile", "mine", *extra, "--reply", "丙", "--reply", "丁", text]), 0)
+            self.assertTrue(complete.call_args.args[2].endswith(
+                f"\n\n【你的回答】\n丙\n\n【用户】\n{again}\n\n【你的回答】\n丁\n\n【用户】\n{again}"), complete.call_args.args[2])
+
+        state["settings"]["prefix_position"] = "system"
+        self.assertTrue(self.tool.continue_talk(state, "jp:nihao", "问", ["丙"], False).endswith("【用户】\n" + self.tool.OTHER_AGAIN))
 
     @unittest.skipUnless(shutil.which("lua"), "requires Lua")
     def test_lua_and_python_build_the_same_user_message(self):

@@ -1542,7 +1542,6 @@ def prefix_position(settings):
     return pos if pos in PREFIX_POSITIONS else DEFAULT_PREFIX_POSITION
 
 
-WRONG_MAX = 10
 # 用户说不对的时候换一套问法，与 Lua 侧的 PROOF_* 逐字一致
 PROOF_PROMPT = """\
 你是中文校对。用户用拼音打了一句话，输入法转错了。你的任务是猜出用户真正想说的话。
@@ -1553,9 +1552,20 @@ PROOF_PROMPT = """\
 PROOF_ASK = ("先写一行“别扭：”，指出最不自然的词和这里真正想说的意思，不超过 20 个字。"
              "再写 3 个改好的整句，每行一个，最自然的在前：三句对别扭的地方要有三种不同的猜测，不能只差语气词、标点或同义说法。不要编号和别的解释。")
 
+PROOF_AGAIN = "这几句用户都说不对，说明刚才找的别扭处或者猜的意思错了。换一个地方怀疑，重新对照拼音，按同样的格式再写 3 句，前面出现过的都不要再写。"
+OTHER_AGAIN = "用户说这个结果不对。重新给一个不同的结果，前面出现过的都不要再写。只输出结果本身，不要解释。"
+
 
 def wrong_list(wrong):
-    return "\n".join(f"- {x}" for x in wrong[-WRONG_MAX:])
+    return "\n".join(f"- {x}" for x in wrong)
+
+
+def request_instructions(state, user_text):
+    """这次要注入的前缀规则文本。"""
+    core, rules, combo, fallback, head = prompt_layers(state)
+    inject = str(state.get("settings", {}).get("prefix_inject", "auto"))
+    return prefix_instructions(user_text if inject == "auto" else None, rules, combo, fallback, head,
+                               rule_words(rules), inject)
 
 
 def compose_request(state, user_text=None, history="", wrong=(), syllables="", rime=""):
@@ -1564,12 +1574,9 @@ def compose_request(state, user_text=None, history="", wrong=(), syllables="", r
     system 核心恒定；词库追加在它后面；前缀规则按「规则位置」决定放 system 末尾还是 user 里。
     """
     settings = state.get("settings", {})
-    core, rules, combo, fallback, head = prompt_layers(state)
-    words = rule_words(rules)
-    prefix_text = user_text if str(settings.get("prefix_inject", "auto")) == "auto" else None
+    core = prompt_layers(state)[0]
     vocab_text = user_text if str(settings.get("vocab_inject", "auto")) == "auto" else None
-    instructions = prefix_instructions(prefix_text, rules, combo, fallback, head, words,
-                                       str(settings.get("prefix_inject", "auto")))
+    instructions = request_instructions(state, user_text)
     pos = prefix_position(settings)
 
     extra = ("\n" + instructions if instructions and pos == "system" else "")
@@ -1592,6 +1599,16 @@ def compose_request(state, user_text=None, history="", wrong=(), syllables="", r
     if wrong:
         body += f"\n\n【用户说这些结果不对】：\n{wrong_list(wrong)}\n请重新给一个不同的结果。只输出结果本身，不要解释。"
     return core, extra, body
+
+
+def continue_talk(state, typed, user_text, replies, proof):
+    """本机 CLI 一次只收一段文字，前几轮对话就接在正文后面写出来；HTTP 线（Lua）发的是真正的多轮消息。"""
+    again = PROOF_AGAIN if proof else OTHER_AGAIN
+    if not proof and prefix_position(state.get("settings", {})) != "system":
+        # 每一轮都重贴规则：规则离得远了，没有预定义的前缀（kr: 这类）会退回输出中文
+        instructions = request_instructions(state, typed)
+        again = (instructions + "\n\n" if instructions else "") + again
+    return user_text + "".join(f"\n\n【你的回答】\n{reply}\n\n【用户】\n{again}" for reply in replies)
 
 
 def compose_system_prompt(state, user_text=None):
@@ -1994,9 +2011,9 @@ def run_chat(argv):
 
 
 def run_ask(argv):
-    """`rime-llm-config ask [--profile ID] [--history TEXT] [--wrong TEXT]... [--syllables TEXT] [--rime TEXT] <text>`：一次性问答，正文写 stdout；
+    """`rime-llm-config ask [--profile ID] [--history TEXT] [--wrong TEXT]... [--reply TEXT]... [--syllables TEXT] [--rime TEXT] <text>`：一次性问答，正文写 stdout；
     失败时 stdout 首行为 `ERR: ...` 并以 1 退出（Lua 侧靠前缀分辨）。"""
-    profile_id, history, wrong, syllables, rime, text = "", "", [], "", "", []
+    profile_id, history, wrong, replies, syllables, rime, text = "", "", [], [], "", "", []
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -2006,6 +2023,8 @@ def run_ask(argv):
             history = argv[i + 1]; i += 2
         elif a == "--wrong" and i + 1 < len(argv):
             wrong.append(argv[i + 1]); i += 2
+        elif a == "--reply" and i + 1 < len(argv):
+            replies.append(argv[i + 1]); i += 2
         elif a == "--syllables" and i + 1 < len(argv):
             syllables = argv[i + 1]; i += 2
         elif a == "--rime" and i + 1 < len(argv):
@@ -2032,7 +2051,8 @@ def run_ask(argv):
         print("ERR: empty input"); return 1
     if history and not history_wanted(state, user_text):
         history = ""
-    core, extra, user_text = compose_request(state, user_text, history, wrong, syllables, rime)
+    core, extra, content = compose_request(state, user_text, history, wrong, syllables, rime)
+    user_text = continue_talk(state, user_text, content, replies, core == PROOF_PROMPT)
     system_prompt = core + extra
     try:
         timeout = float(settings.get("cli_timeout", DEFAULT_CLI_TIMEOUT))

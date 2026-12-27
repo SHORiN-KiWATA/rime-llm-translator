@@ -843,9 +843,31 @@ local function run_config_tool(cmd, who)
     return trim(response), nil
 end
 
+-- 对话只留最近几轮，再早的只留下结果，并进开头「转错的结果」里，一直按下去也不会越发越长
+local KEEP_ROUNDS = 3
+local WRONG_MAX = 30
+local WRONG_MAX_BYTES = 1500   -- 带前缀的一个结果可能是一整段脚本，只数个数管不住
+-- 把用户说不对的分成两截：写进开头那条消息的 old，和原样留在对话里的最近几轮 replies（模型的原话）
+local function split_rounds(wrong)
+    local rounds = wrong and wrong.rounds or {}
+    local from = math.max(1, #rounds - KEEP_ROUNDS + 1)
+    local old, replies = { rime = wrong and wrong.rime }, {}
+    local to = rounds[from] and rounds[from].before or #(wrong or {})
+    local first, bytes = to, to > 0 and #wrong[to] or 0
+    while first > 1 and to - first + 1 < WRONG_MAX and bytes + #wrong[first - 1] <= WRONG_MAX_BYTES do
+        first = first - 1
+        bytes = bytes + #wrong[first]
+    end
+    for i = math.max(1, first), to do old[#old + 1] = wrong[i] end
+    for i = from, #rounds do replies[#replies + 1] = rounds[i].reply end
+    return old, replies
+end
+
 local function ask_cli_backend(cfg, profile_id, profile, send_text, history_text, wrong)
     local wrong_args = {}
-    for i, text in ipairs(wrong or {}) do wrong_args[i] = "--wrong " .. shell_quote(text) .. " " end
+    local old, replies = split_rounds(wrong)
+    for i, text in ipairs(old) do wrong_args[i] = "--wrong " .. shell_quote(text) .. " " end
+    for _, text in ipairs(replies) do wrong_args[#wrong_args + 1] = "--reply " .. shell_quote(text) .. " " end
     local syllables = syllables_of(send_text)
     if syllables ~= "" then wrong_args[#wrong_args + 1] = "--syllables " .. shell_quote(syllables) .. " " end
     if wrong and (wrong.rime or "") ~= "" then wrong_args[#wrong_args + 1] = "--rime " .. shell_quote(wrong.rime) .. " " end
@@ -1037,17 +1059,32 @@ local PROOF_PROMPT = [[
 - 用户常聊电脑、Linux、编程、AI 和游戏，英文词照原文写。]]
 local PROOF_ASK = "先写一行“别扭：”，指出最不自然的词和这里真正想说的意思，不超过 20 个字。"
     .. "再写 3 个改好的整句，每行一个，最自然的在前：三句对别扭的地方要有三种不同的猜测，不能只差语气词、标点或同义说法。不要编号和别的解释。"
-local WRONG_MAX = 10
+-- 再按一次就接着这段对话往下问：模型看得到自己猜过什么、错在哪儿，才会换个地方怀疑
+local PROOF_AGAIN = "这几句用户都说不对，说明刚才找的别扭处或者猜的意思错了。换一个地方怀疑，重新对照拼音，按同样的格式再写 3 句，前面出现过的都不要再写。"
+local OTHER_AGAIN = "用户说这个结果不对。重新给一个不同的结果，前面出现过的都不要再写。只输出结果本身，不要解释。"
 local MORE_SHOW = 3
+-- 接着猜时的随机性：太低就反复写同样几句，还得多问一次
+local AGAIN_TEMPERATURE = 0.7
 
 local function wrong_list(wrong)
     local lines = {}
-    for i = math.max(1, #wrong - WRONG_MAX + 1), #wrong do lines[#lines + 1] = "- " .. wrong[i] end
+    for i, text in ipairs(wrong) do lines[i] = "- " .. text end
     return table.concat(lines, "\n")
 end
 
 local function wants_proof(send_text, wrong)
     return wrong ~= nil and #wrong > 0 and #split_prefix(send_text) == 0
+end
+
+-- 带前缀的每一轮都重贴规则：规则离得远了，没有预定义的前缀（kr: 这类）会退回输出中文
+local function build_messages(user_content, replies, proof, instructions)
+    local again = proof and PROOF_AGAIN or (instructions ~= "" and instructions .. "\n\n" or "") .. OTHER_AGAIN
+    local messages = { { role = "user", content = user_content } }
+    for _, reply in ipairs(replies) do
+        messages[#messages + 1] = { role = "assistant", content = reply }
+        messages[#messages + 1] = { role = "user", content = again }
+    end
+    return messages
 end
 
 -- Rime 自己拼的整句，用户说不对时给模型参考：它常把模型漏掉的词补上（`mei yi xiang` 是每一项）。
@@ -1090,7 +1127,8 @@ local function without_punctuation(text)
     return text
 end
 
--- 把换来的结果拆开，去掉空行、编号和用户说过不对的
+-- 把换来的结果拆开，去掉空行、编号和用户说过不对的。第二个返回值是留给对话的原话：多写的几句没显示过，
+-- 用户谈不上说它不对，要截掉
 local function parse_more(text, prefixed, wrong)
     local seen, out = {}, {}
     local function key(item) return prefixed and item or without_punctuation(item) end
@@ -1101,13 +1139,16 @@ local function parse_more(text, prefixed, wrong)
             out[#out + 1] = item
         end
     end
-    if prefixed then add(text) return out end
+    if prefixed then add(text) return out, text end
+    local heard = {}
     for line in string.gmatch(text, "[^\r\n]+") do
+        if #out >= MORE_SHOW then break end
+        heard[#heard + 1] = line
         local item = string.find(line, "^%s*别扭：") and "" or string.gsub(line, "^%s*[-*]%s+", "")
         item = string.gsub(item, "^%s*%d+[.)]%s+", "")
-        if #out < MORE_SHOW then add(trim(item)) end
+        add(trim(item))
     end
-    return out
+    return out, table.concat(heard, "\n")
 end
 
 -- user 正文：上文 + 当前输入，规则按配置贴在输入前或输入后。带前缀的（jp: / sh: / call: …）说不对
@@ -1241,7 +1282,7 @@ local function zen_lower_body(body, profile, protocol)
     body.tools = tools
 end
 
-local function build_body(cfg, profile, protocol, system_core, system_extra, user_content, send_text, pinfo)
+local function build_body(cfg, profile, protocol, system_core, system_extra, messages, send_text, pinfo)
     local body = { model = profile.model }
     body.max_tokens = max_tokens_for(cfg, profile, send_text or "", pinfo or { count = 1 })
     system_extra = system_extra or ""
@@ -1258,12 +1299,10 @@ local function build_body(cfg, profile, protocol, system_core, system_extra, use
             end
             body.system = blocks
         end
-        body.messages = { { role = "user", content = user_content } }
+        body.messages = messages
     else
-        body.messages = {
-            { role = "system", content = system_core .. system_extra },
-            { role = "user", content = user_content },
-        }
+        body.messages = { { role = "system", content = system_core .. system_extra } }
+        for _, message in ipairs(messages) do body.messages[#body.messages + 1] = message end
     end
     -- temperature：profile 里 false 表示不传（Anthropic 思考模式要求）；nil 用全局
     if profile.temperature ~= false then
@@ -1492,10 +1531,14 @@ local function ask_http_backend(cfg, profile_id, profile, send_text, history_tex
     local protocol = effective_protocol(profile)
     local instructions = prefix_instructions(cfg, pinfo)
     local core, extra = compose_system(cfg, send_text, pinfo, instructions)
-    if wants_proof(send_text, wrong) then core = PROOF_PROMPT end
-    local user_content = build_user_content(cfg, send_text, history_text, instructions, wrong)
-    local body = build_body(cfg, profile, protocol, core, extra, user_content, send_text, pinfo)
-    if hotter and type(body.temperature) == "number" then body.temperature = math.max(body.temperature, 1.0) end
+    local old, replies = split_rounds(wrong)
+    local proof = wants_proof(send_text, old)
+    if proof then core = PROOF_PROMPT end
+    local messages = build_messages(build_user_content(cfg, send_text, history_text, instructions, old), replies, proof,
+        position_of(cfg) == "system" and "" or instructions)
+    local body = build_body(cfg, profile, protocol, core, extra, messages, send_text, pinfo)
+    local warm = hotter and 1.0 or proof and #replies > 0 and AGAIN_TEMPERATURE
+    if warm and type(body.temperature) == "number" then body.temperature = math.max(body.temperature, warm) end
     local body_json = json.encode(body)
 
     local response, err = http_request(cfg, profile, protocol, body_json)
@@ -1540,7 +1583,10 @@ end
 -- 最近一次显示的结果。processor 靠 input 认出编码区还是那一句，把 again 置上再让 Rime 重新
 -- 翻译；translator 看到 again 就把 list 挪进 wrong，带着它们重新问
 --   key 缓存键 / input 编码区 / list 正显示的结果 / note 第一个的注释 / partial 是被截断的
---   wrong 用户说不对的结果，不再显示；wrong.rime 是 Rime 自己拼的整句
+--   history 问第一次时的上文，同一句里不再变，免得等久了上文过期、对话从头来
+--   reply 模型的原话，拿来接着对话；没有就用 list
+--   wrong 用户说不对的结果，不再显示；wrong.rime 是 Rime 自己拼的整句；wrong.rounds 是对话里
+--   已经过去的几轮：reply 模型的原话 / before 这一轮之前 wrong 有几个
 local last = { list = {}, wrong = {} }
 
 -- 等答案时输入法是冻住的，这期间连按的键会排队，答案一出来就全到了；隔这么久才算是看过答案之后按的
@@ -1638,7 +1684,8 @@ local function translator_func(input, seg, env)
     -- 前缀只判断"出现了哪几个"，它们的语义仍然写在提示词里由模型理解
     local pinfo = analyze_prefix(cfg, send_text)
     local name = profile.name or "AI"
-    local history_text = recent_history(cfg)
+    local typed_history = armed == input and last.input == input and last.history or recent_history(cfg)
+    local history_text = typed_history
     local history_key = history_text
     if not history_wanted(cfg, pinfo) then
         -- 不带上文的请求（call: / cmd: / sh:）用上屏次数当键：同一次输入里重建菜单照样命中，
@@ -1652,7 +1699,7 @@ local function translator_func(input, seg, env)
     -- 没装 processor 的旧接法不会重置 last，每次都当新的一句
     if last.key ~= cache_key or armed ~= input then last = { key = cache_key, list = {}, wrong = {} } end
     local again = last.again
-    last.again, last.input, last.base64 = nil, input, want_base64
+    last.again, last.input, last.base64, last.history = nil, input, want_base64, typed_history
     local wrong = last.wrong
 
     if disk_cache_usable(cfg, send_text, pinfo.count) then
@@ -1678,6 +1725,11 @@ local function translator_func(input, seg, env)
     if again then
         -- 用户说不对：从列表和缓存里都拿掉。被截断的是没答完，不算答错，重问就行
         if #last.list > 0 and not last.partial then
+            -- 校对的第一问就是拿第一次的答案当错例开头，所以那一次不算一轮
+            if #wrong > 0 or not wants_proof(send_text, last.list) then
+                wrong.rounds = wrong.rounds or {}
+                table.insert(wrong.rounds, { reply = last.reply or table.concat(last.list, "\n"), before = #wrong })
+            end
             for _, text in ipairs(last.list) do wrong[#wrong + 1] = text end
             if wants_proof(send_text, wrong) and not wrong.rime then
                 wrong.rime = rime_sentence(env, typed)
@@ -1688,7 +1740,7 @@ local function translator_func(input, seg, env)
             if last.disk_key then disk_cache_drop(cfg, last.disk_key) end
         end
         cache_drop(cache_key)
-        last.list, last.partial = {}, nil
+        last.list, last.partial, last.reply = {}, nil, nil
     elseif #last.list > 0 then
         show(last.list, last.note)
         return
@@ -1712,7 +1764,7 @@ local function translator_func(input, seg, env)
         end
     end
 
-    local list = {}
+    local list, heard = {}, nil
     if text and text ~= "" then
         if #wrong == 0 then
             list = { text }
@@ -1721,18 +1773,23 @@ local function translator_func(input, seg, env)
             cache_put(cache_key, text, truncated and ERROR_TTL or nil)
         else
             -- 换来的不一定对，先不进缓存；用户真选了哪个，上屏时由 keep_chosen_answer 记
-            list = parse_more(text, pinfo.count > 0, wrong)
+            list, heard = parse_more(text, pinfo.count > 0, wrong)
             if #list == 0 and not is_cli then
                 -- 全是说过不对的：原样再问多半还是这几个，提高随机性再问一次。平时不这么做，
                 -- 随机性一高，头一批就开始胡来
                 text, err, truncated = ask_http_backend(cfg, profile_id, profile, send_text, history_text, pinfo, wrong, true)
-                list = parse_more(text or "", pinfo.count > 0, wrong)
+                list, heard = parse_more(text or "", pinfo.count > 0, wrong)
+            end
+            -- 整批都是说过不对的，也算一轮：下次按的时候模型看得到自己在重复，不会原样再来
+            if #list == 0 and heard ~= "" and not truncated then
+                wrong.rounds = wrong.rounds or {}
+                table.insert(wrong.rounds, { reply = heard, before = #wrong })
             end
             if not err then err = "模型没有给出新的候选，可以再按一次重试" end
         end
     end
     if #list > 0 then
-        last.partial = truncated
+        last.partial, last.reply = truncated, heard
         show(list, (from_disk and " ·缓存" or "") .. (truncated and " ⚠ 不完整" or ""))
     else
         -- 失败也进缓存（5 秒）：Rime 重建候选菜单时不会把同一个失败请求再发一遍
@@ -1854,6 +1911,8 @@ return {
     _compose_system = compose_system,
     _prefix_instructions = prefix_instructions,
     _build_user_content = build_user_content,
+    _build_messages = build_messages,
+    _split_rounds = split_rounds,
     _syllables_of = syllables_of,
     _proof_prompt = PROOF_PROMPT,
     _split_known = split_known,

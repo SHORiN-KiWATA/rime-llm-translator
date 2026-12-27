@@ -137,13 +137,22 @@ check("the wrong answer leaves the list", texts() == "乙|丙|丁", texts())
 check("and the cache; replacements are not stored yet", not on_disk('"甲"') and not on_disk('"乙"'), "cache")
 calls = 0; retranslate(); check("a menu rebuild does not re-ask", calls == 0 and texts() == "乙|丙|丁", texts())
 shift = shift + 1; reply = "己"; press("v")
-check("the whole batch is replaced", texts() == "己" and last:find("--wrong '甲' --wrong '乙' --wrong '丙' --wrong '丁' ", 1, true), last)
+check("the whole batch is replaced", texts() == "己" and last:find("--wrong '甲' --reply '别扭：“甲”不通", 1, true) and not last:find("--wrong '乙'", 1, true), last)
+check("sentences that were never shown are not called wrong", last:find("丁' ", 1, true) and not last:find("戊", 1, true), last)
 shift = shift + 1; reply = "甲\n己"; press("v")
+local repeated = last
 check("a CLI that only repeats itself is reported", calls == 1 and #shown == 1 and shown[1].comment:find("没有给出新的候选", 1, true), shown[1].comment)
 shift = shift + 1; reply = "ERR: down"; press("v")
 check("a failure is shown", shown[1].comment:find("down", 1, true), shown[1].comment)
 shift = shift + 1; reply = "庚"; press("v")
-check("and can be retried", texts() == "庚" and last:find("--wrong '己' ", 1, true), last)
+check("and can be retried", texts() == "庚" and last:find("--reply '己' --reply '甲\n己' ", 1, true) and not repeated:find("--reply '甲\n己' ", 1, true), last)
+-- 一直按下去：对话只留最近 3 轮，更早的收进开头的列表；说过不对的永远不再出现
+for i, name in ipairs({ "辛", "壬", "癸" }) do shift = shift + 1; reply = "庚\n甲\n" .. name; press("v")
+    check("round " .. i .. " only shows what is new", texts() == name, texts()) end
+local _, replies = last:gsub("%-%-reply ", "")
+check("only the last rounds stay in the talk", replies == 3 and last:find("--wrong '甲' --wrong '乙' --wrong '丙' --wrong '丁' --wrong '己' --reply '庚' --reply '庚\n甲\n辛' --reply '庚\n甲\n壬' ", 1, true), last)
+shift = shift + 1; set("minutes", "10"); reply = "子"; commit("别处上屏"); arm("huanjigexinde"); shift = shift + 700; reply = "丑"; press("v")
+check("the context stays put while a talk goes on", last:find("--history '别处上屏' --wrong", 1, true), last)
 reply = "甲"; arm("huanjigexinde")
 check("abandoned replacements leave nothing behind", texts() == "甲" and not last:find("--wrong", 1, true), texts())
 shift = shift + 1; reply = "乙\n丙"; press("v"); commit("丙")
@@ -162,7 +171,16 @@ io.popen = real_popen
 set("active", "parrot"); arm("zongshichongfu"); check("parrot answers", texts() == "老样子", texts())
 shift = shift + 1; press("v")
 check("a reply that only repeats is asked again hotter", texts() == "新花样", texts())
+-- 接着猜的请求是一段真正的多轮对话，test_regressions.py 里核对发出去的内容
+set("active", "talk"); arm("yizhicaixiaqu"); for _ = 1, 5 do shift = shift + 1; press("v") end
+check("every press continues the talk", texts() == "第5批", texts())
+arm("jp:yizhicaixiaqu"); shift = shift + 1; press("v")
+set("position", "system"); set("stamp", "position"); shift = shift + 3
+arm("jp:lingyige"); shift = shift + 1; press("v"); set("position", "user_after"); shift = shift + 3
+arm("yijieduan"); shift = shift + 1; press("v")
 io.popen = fake_popen; set("active", "cli")
+local claude = llm._build_body({}, { model = "m" }, "anthropic", "核心", "", llm._build_messages("问", { "答" }, true, ""), "wen", { count = 0 })
+check("anthropic gets the same talk", #claude.messages == 3 and claude.messages[2].role == "assistant" and claude.messages[3].role == "user", #claude.messages)
 
 -- Rime 自己拼的整句：只在用户说不对时查，另开的翻译器查完就得回收
 local queried, opened = {}, setmetatable({}, { __mode = "k" })
@@ -187,6 +205,12 @@ shift = shift + 1
 check("an answered chat is not repeated", press("v") == 2 and calls == 0, calls)
 ctx.input = "l"; ctx.caret_pos = 1
 check("v still types lv", press("v") == 2, "swallowed")
+
+local long = { rounds = {} }
+for i = 1, 50 do long[i] = string.rep("长", 100) .. i end
+check("old answers are capped by size", #llm._split_rounds(long) == 4 and llm._split_rounds(long)[4] == long[50], #llm._split_rounds(long))
+for i = 1, 50 do long[i] = "短" .. i end
+check("and by number", #llm._split_rounds(long) == 30 and llm._split_rounds(long)[1] == "短21", #llm._split_rounds(long))
 
 local cfg = { vocab = { terms = {}, maps = { { "yihuan", "异环" } } } }
 check("vocab matches expanded flypy", llm._vocab_text(cfg, "yi huan"):find("异环", 1, true), "no match")
